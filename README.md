@@ -1,0 +1,272 @@
+# BeautyReborn
+
+A small web app for running a privately owned skin care studio: clients, inventory,
+treatments performed, gift cards, and the books.
+
+All data lives in a single SQLite file you can copy, back up, or move at will.
+Nothing is sent anywhere.
+
+By default it listens on `127.0.0.1` only, so on your own computer it needs no
+login and no setup. Point it at the network (`BR_HOST=0.0.0.0`, or run the
+container) and a password becomes mandatory — see
+[Running on TrueNAS SCALE](#running-on-truenas-scale).
+
+## Getting started
+
+```bash
+npm install
+npm start
+```
+
+Then open **http://127.0.0.1:4000**.
+
+Want to look around with realistic numbers first?
+
+```bash
+npm run seed       # loads ~5 months of demo clients, visits, stock and expenses
+```
+
+`seed` refuses to run if the database already has clients, so it cannot clobber
+real records. To start over for real, delete the `data/` folder.
+
+### First things to set up
+
+1. **Setup → New service type** — add the treatments you offer with their standard
+   prices. Logging a visit then becomes two clicks.
+2. **Inventory → New product** — add what you stock. Set a *retail price* for
+   anything you sell to clients; leave it at 0 for back-bar-only product. Set a
+   *reorder level* and the dashboard will tell you when to buy more.
+3. **Clients → New client** — or add them as you go.
+
+If you sell packages, set a *package price* on each service in step 1 — that's the
+rate a pre-paid client is charged. See
+[Pre-paid accounts and package pricing](#pre-paid-accounts-and-package-pricing).
+
+## What it does
+
+| Page | What lives there |
+|---|---|
+| **Dashboard** | Month-to-date revenue and net income, what was collected today, what needs reordering, gift cards expiring soon, clients you have not seen in 90 days |
+| **Clients** | Contact details, skin type, allergies, notes, plus each client's full visit history, pre-paid balance, gift cards and retail purchases |
+| **Services** | Every treatment: date, client, service, rate, price, gratuity, payment method, gift card or pre-paid credit applied, product consumed, notes |
+| **Inventory** | Products with live stock on hand, and the full movement ledger behind it (received, sold, used, adjusted, written off) |
+| **Gift cards** | Issue, track, redeem, void. Shows the balance on every card and the total you still owe |
+| **Pre-paid accounts** | Load funds onto a client's account, spend them at your package rate, refund what's left. Lives on each client's page |
+| **Expenses** | Rent, utilities, insurance and the like, grouped by category |
+| **Accounting** | The books on two bases, a month-by-month trend, and breakdowns by service, payment method, category and client |
+| **Setup** | Your service menu, CSV exports, and a plain-language note on how the accounting works |
+
+## How the accounting works
+
+Two numbers matter and they are not the same, so both are reported side by side.
+
+**Earned basis** is profitability — revenue is counted on the day the treatment
+happened:
+
+- Service price and gratuity are revenue on the service date. Gratuity is included
+  in revenue because you are the one performing the work; it is also reported on its
+  own line so you can see it separately.
+- Retail sales are revenue when the product leaves the shelf.
+- Product becomes a *cost* only when it is sold, used in a treatment, or written
+  off — not when it is bought.
+- Redeeming a gift card **is** revenue, even though no money changes hands that day.
+- Spending pre-paid credit is revenue too, at the package price for that service.
+
+**Cash basis** is what actually hit the bank:
+
+- Selling a gift card is cash in, but not revenue yet — it sits as a liability until
+  the card is used. The dashboard and the Gift cards page both show that outstanding
+  balance.
+- Loading pre-paid funds works identically: cash the day the client pays you, a
+  liability until they use it. Refunding what's left is cash out.
+- Buying inventory is cash out on the day you pay for it.
+
+So a month with heavy gift-card sales looks great on cash and ordinary on earnings,
+and the month those cards get redeemed looks the other way around. That is correct,
+and it is why both statements are shown.
+
+Stock on hand, gift card balances and pre-paid account balances are never stored as
+a number that can drift — each is derived from its ledger of movements, so the
+figure and its history can never disagree.
+
+## Pre-paid accounts and package pricing
+
+Clients can load money onto their account up front and then draw services from it
+at a cheaper rate.
+
+**Set the rates.** On **Setup → service menu**, each service has a *standard price*
+and an optional *package price*. The package price is what a client pays when the
+visit comes out of their pre-paid balance. Leave it at 0 and that service always
+charges the standard price, even to a pre-paid client. A package price above the
+standard price is refused.
+
+**Load the funds.** On a client's page, **Load funds**. Record what they paid and
+how. Top them up as often as you like; the account page shows every movement and
+the running balance.
+
+**Log the visit.** When you log a service for a client who has credit, the form
+offers a *Rate* of either standard or package. Pick package and it fills in that
+service's package price and draws it from the balance — both still editable if a
+particular visit is different. The package option only appears when the client
+actually has credit and that service actually has a package price.
+
+**What it does to the books.** Loading funds is cash, not revenue — it's money you
+owe the client in treatments, so it sits as a liability (shown on the dashboard and
+on Accounting) until they use it. Each visit paid from credit earns the package
+price on the day it happens. Accounting's *Standard versus package pricing* table
+shows how many visits went at each rate and what each earned, so you can judge
+whether the discount is paying for itself.
+
+**Refunds and corrections.** *Refund* pays a balance back out and counts as cash
+out. *Correct balance* fixes a mistake and asks you to say why. Neither can take an
+account below zero, and credit already spent on a visit can only be undone by
+editing or deleting that visit.
+
+## Your data
+
+Everything is in `data/beautyreborn.db`. Nothing is sent anywhere.
+
+```bash
+npm run backup     # timestamped copy into data/backups/
+```
+
+That uses SQLite's online backup, so it is safe to run while the app is open. Copy
+`data/backups/` somewhere off this machine from time to time — an external drive or
+a cloud folder. A single file is the whole business record.
+
+CSV exports for clients, services, products, stock movements, gift cards and
+expenses are on the Accounting and Setup pages, for a spreadsheet or an accountant.
+
+## Running on TrueNAS SCALE
+
+Tested approach for SCALE 24.10 (Electric Eel) and newer, where apps are Docker
+Compose. You need SSH or Shell access to the NAS once, to build the image.
+
+### 1. Create a dataset for the data
+
+In the UI: **Datasets → add a dataset**, e.g. `apps/beautyreborn`. Then from the
+shell, make a `data` folder inside it that the container's user can write to:
+
+```bash
+mkdir -p /mnt/POOL/apps/beautyreborn/data
+chown -R 1000:1000 /mnt/POOL/apps/beautyreborn/data
+```
+
+Replace `POOL` with your pool name throughout. The uid `1000` is the unprivileged
+`node` user the image runs as — if this is wrong the app stops at startup and tells
+you so explicitly rather than failing mysteriously.
+
+It must be a **local ZFS dataset**, not an NFS or SMB share. SQLite needs real file
+locking and network filesystems do not provide it reliably.
+
+### 2. Copy the source onto the NAS and build the image
+
+```bash
+# from your Mac
+scp -r /Users/bryanluo/beautyreborn root@truenas.local:/mnt/POOL/apps/beautyreborn/src-build
+
+# on the NAS
+cd /mnt/POOL/apps/beautyreborn/src-build
+docker build -t beautyreborn:1 .
+```
+
+The build compiles `better-sqlite3` against the image's Node, which is why it is
+built on the NAS rather than copied from your Mac — a macOS binary will not run in
+a Linux container. The build folder is only needed at build time; you can delete it
+afterwards, or keep it to rebuild after changes.
+
+### 3. Install it as a Custom App
+
+**Apps → Discover Apps → Custom App → Install via YAML**, then paste the contents
+of `docker-compose.yml` from this repo with `POOL` replaced by your pool name. It
+sets `restart: unless-stopped`, a read-only root filesystem, `no-new-privileges`,
+and a healthcheck.
+
+### 4. Set the password
+
+Open `http://truenas.local:4000` (or your NAS's IP). Because it is now reachable
+over the network, the first screen asks you to create a password — until you do,
+every page and API call is refused, so there is no window in which it sits open.
+
+If you would rather set it up front, add this to the `environment:` block before
+installing and it will be applied on first start:
+
+```yaml
+      BR_PASSWORD: your-password-here
+```
+
+Forgotten it later? From the NAS shell:
+
+```bash
+docker exec -it beautyreborn node src/set-password.js 'a new password'
+```
+
+### After an upgrade
+
+The interface loads each page as a separate module, so a browser tab left open
+across an upgrade keeps running the old code. The app watches the server's build
+id and offers a **Reload now** banner when they differ, so you do not have to think
+about it — but if a page looks like it is missing something you just deployed, a
+plain reload is always the answer. Code and markup are served `no-store`, so no
+hard reload or cache clearing is ever needed.
+
+### Backups
+
+The TrueNAS way is best here: set a **periodic snapshot task** plus a **replication
+task** on `apps/beautyreborn`, and ZFS handles versioned, off-box copies of the
+database for you. Snapshots are atomic, so they are safe to take while the app is
+running.
+
+The app's own `npm run backup` still works inside the container if you want a plain
+`.db` file:
+
+```bash
+docker exec -it beautyreborn node src/backup.js   # lands in /data/backups
+```
+
+### Reaching it securely
+
+The container speaks plain HTTP. On a home LAN behind a router that is usually
+accepted, but the password travels in the clear on your network, so:
+
+- **Do not port-forward this to the internet.** If you want access from outside,
+  use Tailscale or WireGuard and reach the NAS over the VPN.
+- For HTTPS on the LAN, put it behind a reverse proxy that terminates TLS, and set
+  `BR_TRUST_PROXY=1` so the session cookie is marked `Secure`.
+
+## Options
+
+| Variable | Default | Purpose |
+|---|---|---|
+| `BR_PORT` | `4000` | Port to listen on |
+| `BR_HOST` | `127.0.0.1` | Set to `0.0.0.0` to let other devices reach it. Doing so makes a password mandatory |
+| `BR_DATA_DIR` | `./data` | Where the database lives |
+| `BR_PASSWORD` | — | Sets the owner password on first start if none exists. Never overwrites an existing one |
+| `BR_TRUST_PROXY` | `0` | Set to `1` behind a reverse proxy, so client IPs and HTTPS detection come from `X-Forwarded-*` |
+
+## Tests
+
+```bash
+npm run test:ui                                   # against a local instance
+BR_URL=http://truenas.local:4000 npm run test:ui  # against the container
+```
+
+Needs the app running and demo data seeded.
+
+Drives the real interface in headless Chrome: fills in each form, submits it, and
+checks the server recorded what it should — including that applying a gift card to a
+service reduces that card's balance, that product used in a treatment comes off the
+shelf at cost, and that over-applying a gift card is refused with a readable message.
+Skipped automatically if Chrome is not installed.
+
+## Layout
+
+```
+src/db.js       schema; money is integer cents, dates are YYYY-MM-DD
+src/api.js      the JSON API and all the reporting queries
+src/auth.js     password login: scrypt hash, DB-backed sessions, route guards
+src/server.js   express app, loopback-only by default
+public/js/      the interface: core.js (shared widgets), chart.js, views/
+Dockerfile      two-stage build; better-sqlite3 compiled against the runtime Node
+docker-compose.yml  ready to paste into a TrueNAS SCALE Custom App
+```

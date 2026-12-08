@@ -1,0 +1,1077 @@
+import express from 'express';
+import db from './db.js';
+
+export const api = express.Router();
+
+/* ------------------------------------------------------------------ helpers */
+
+class HttpError extends Error {
+  constructor(status, message) {
+    super(message);
+    this.status = status;
+  }
+}
+const bad = (msg) => new HttpError(400, msg);
+
+const str = (v, fallback = '') => (v === undefined || v === null ? fallback : String(v).trim());
+
+const int = (v, fallback = 0) => {
+  if (v === '' || v === undefined || v === null) return fallback;
+  const n = Math.round(Number(v));
+  if (!Number.isFinite(n)) throw bad(`Expected a number, got "${v}"`);
+  return n;
+};
+
+const num = (v, fallback = 0) => {
+  if (v === '' || v === undefined || v === null) return fallback;
+  const n = Number(v);
+  if (!Number.isFinite(n)) throw bad(`Expected a number, got "${v}"`);
+  return n;
+};
+
+const bool = (v, fallback = 1) => {
+  if (v === undefined || v === null || v === '') return fallback;
+  return v === true || v === 1 || v === '1' || v === 'true' ? 1 : 0;
+};
+
+/**
+ * Today's date in the server's local time zone (set TZ in a container), never UTC.
+ * toISOString() is UTC, so in the evening in the Americas it already reads tomorrow.
+ */
+const localDate = (offsetDays = 0) => {
+  const d = new Date();
+  d.setDate(d.getDate() + offsetDays);
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+};
+
+const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
+const date = (v, { required = false, field = 'date' } = {}) => {
+  const s = str(v);
+  if (!s) {
+    if (required) throw bad(`${field} is required`);
+    return null;
+  }
+  if (!DATE_RE.test(s)) throw bad(`${field} must be formatted YYYY-MM-DD`);
+  return s;
+};
+
+const nullableId = (v) => {
+  if (v === '' || v === undefined || v === null || v === 'null') return null;
+  return int(v);
+};
+
+const requiredId = (v, field) => {
+  const n = nullableId(v);
+  if (!n) throw bad(`${field} is required`);
+  return n;
+};
+
+/** Range filter shared by every report: inclusive from/to, wide open by default. */
+const range = (q) => ({
+  from: date(q.from, { field: 'from' }) || '0001-01-01',
+  to: date(q.to, { field: 'to' }) || '9999-12-31',
+});
+
+/** Wrap an async/throwing handler so errors reach the error middleware. */
+const h = (fn) => (req, res, next) => {
+  try {
+    const out = fn(req, res);
+    if (out !== undefined) res.json(out);
+  } catch (err) {
+    next(err);
+  }
+};
+
+/**
+ * Registers GET /path, GET /path/:id, POST /path, PUT /path/:id, DELETE /path/:id.
+ * `parse` turns a request body into a flat column->value object.
+ */
+function crud(path, { table, parse, listSql, oneSql, orderBy = 'id DESC', skipDelete = false }) {
+  const list = listSql || `SELECT * FROM ${table}`;
+  const one = oneSql || list;
+
+  api.get(path, h(() => db.prepare(`${list} ORDER BY ${orderBy}`).all()));
+
+  api.get(`${path}/:id`, h((req) => {
+    const row = db.prepare(`SELECT * FROM (${one}) WHERE id = ?`).get(int(req.params.id));
+    if (!row) throw new HttpError(404, 'Not found');
+    return row;
+  }));
+
+  api.post(path, h((req, res) => {
+    const data = parse(req.body || {});
+    const cols = Object.keys(data);
+    const stmt = db.prepare(
+      `INSERT INTO ${table} (${cols.join(', ')}) VALUES (${cols.map(() => '?').join(', ')})`
+    );
+    const info = stmt.run(cols.map((c) => data[c]));
+    res.status(201).json(db.prepare(`SELECT * FROM (${one}) WHERE id = ?`).get(info.lastInsertRowid));
+  }));
+
+  api.put(`${path}/:id`, h((req) => {
+    const id = int(req.params.id);
+    const data = parse(req.body || {});
+    const cols = Object.keys(data);
+    const info = db
+      .prepare(`UPDATE ${table} SET ${cols.map((c) => `${c} = ?`).join(', ')} WHERE id = ?`)
+      .run([...cols.map((c) => data[c]), id]);
+    if (info.changes === 0) throw new HttpError(404, 'Not found');
+    return db.prepare(`SELECT * FROM (${one}) WHERE id = ?`).get(id);
+  }));
+
+  // Tables with referencing rows register their own guarded delete instead.
+  if (skipDelete) return;
+  api.delete(`${path}/:id`, h((req) => {
+    const info = db.prepare(`DELETE FROM ${table} WHERE id = ?`).run(int(req.params.id));
+    if (info.changes === 0) throw new HttpError(404, 'Not found');
+    return { deleted: true };
+  }));
+}
+
+/* ------------------------------------------------------------------ clients */
+
+const CLIENT_LIST = `
+  SELECT c.*,
+         (SELECT COUNT(*) FROM service_logs s WHERE s.client_id = c.id)       AS visit_count,
+         (SELECT MAX(s.service_date) FROM service_logs s WHERE s.client_id = c.id) AS last_visit,
+         (SELECT COALESCE(SUM(s.price_cents + s.gratuity_cents), 0)
+            FROM service_logs s WHERE s.client_id = c.id)                    AS lifetime_cents,
+         (SELECT COALESCE(SUM(a.amount_cents), 0)
+            FROM account_tx a WHERE a.client_id = c.id)                      AS account_balance_cents,
+         (SELECT COALESCE(SUM(a.amount_cents), 0)
+            FROM account_tx a WHERE a.client_id = c.id AND a.tx_type = 'deposit') AS account_deposited_cents
+  FROM clients c`;
+
+crud('/clients', {
+  table: 'clients',
+  listSql: CLIENT_LIST,
+  orderBy: 'last_name COLLATE NOCASE, first_name COLLATE NOCASE',
+  skipDelete: true,
+  parse: (b) => {
+    const first = str(b.first_name);
+    if (!first) throw bad('First name is required');
+    return {
+      first_name: first,
+      last_name: str(b.last_name),
+      phone: str(b.phone),
+      email: str(b.email),
+      birthday: date(b.birthday, { field: 'birthday' }),
+      address: str(b.address),
+      skin_type: str(b.skin_type),
+      allergies: str(b.allergies),
+      notes: str(b.notes),
+      active: bool(b.active),
+    };
+  },
+});
+
+api.delete('/clients/:id', h((req) => {
+  const id = int(req.params.id);
+  const visits = db.prepare(`SELECT COUNT(*) AS n FROM service_logs WHERE client_id = ?`).get(id).n;
+  if (visits > 0) {
+    throw bad(`This client has ${visits} logged service(s). Mark them inactive instead of deleting them.`);
+  }
+  const account = db.prepare(`SELECT COUNT(*) AS n FROM account_tx WHERE client_id = ?`).get(id).n;
+  if (account > 0) {
+    throw bad('This client has account activity. Refund any remaining balance, then mark them inactive.');
+  }
+  return db.transaction(() => {
+    // Retail sales and gift cards survive the client record; they just lose the link.
+    db.prepare(`UPDATE inventory_tx SET client_id = NULL WHERE client_id = ?`).run(id);
+    db.prepare(`UPDATE gift_certificates SET purchaser_client_id = NULL WHERE purchaser_client_id = ?`).run(id);
+    db.prepare(`UPDATE gift_certificates SET recipient_client_id = NULL WHERE recipient_client_id = ?`).run(id);
+    const info = db.prepare(`DELETE FROM clients WHERE id = ?`).run(id);
+    if (info.changes === 0) throw new HttpError(404, 'Not found');
+    return { deleted: true };
+  })();
+}));
+
+/** Everything about one client: profile, visit history, gift certificates, retail purchases. */
+api.get('/clients/:id/history', h((req) => {
+  const id = int(req.params.id);
+  const client = db.prepare(`SELECT * FROM (${CLIENT_LIST}) WHERE id = ?`).get(id);
+  if (!client) throw new HttpError(404, 'Client not found');
+  return {
+    client,
+    services: db.prepare(`SELECT * FROM (${SERVICE_LIST}) WHERE client_id = ? ORDER BY service_date DESC, id DESC`).all(id),
+    gift_certificates: db
+      .prepare(
+        `SELECT * FROM gift_certificate_balances
+         WHERE recipient_client_id = ? OR purchaser_client_id = ?
+         ORDER BY issue_date DESC`
+      )
+      .all(id, id),
+    retail: db
+      .prepare(
+        `SELECT t.*, p.name AS product_name
+         FROM inventory_tx t JOIN products p ON p.id = t.product_id
+         WHERE t.client_id = ? AND t.tx_type = 'sale'
+         ORDER BY t.tx_date DESC`
+      )
+      .all(id),
+    account: db.prepare(`SELECT * FROM (${ACCOUNT_LIST}) WHERE client_id = ? ORDER BY tx_date DESC, id DESC`).all(id),
+  };
+}));
+
+/* ------------------------------------------------------- pre-paid accounts */
+
+const ACCOUNT_LIST = `
+  SELECT a.*,
+         TRIM(c.first_name || ' ' || c.last_name) AS client_name,
+         s.service_date,
+         COALESCE(st.name, '')                    AS service_type_name
+  FROM account_tx a
+  JOIN clients c ON c.id = a.client_id
+  LEFT JOIN service_logs s ON s.id = a.service_log_id
+  LEFT JOIN service_types st ON st.id = s.service_type_id`;
+
+const accountBalance = (clientId) =>
+  db.prepare(`SELECT COALESCE(SUM(amount_cents), 0) AS v FROM account_tx WHERE client_id = ?`).get(clientId).v;
+
+const ACCOUNT_TYPES = new Set(['deposit', 'redeem', 'refund', 'adjust']);
+
+api.get('/account-tx', h((req) => {
+  const { from, to } = range(req.query);
+  const clientId = nullableId(req.query.client_id);
+  return db
+    .prepare(
+      `SELECT * FROM (${ACCOUNT_LIST})
+       WHERE tx_date BETWEEN ? AND ? AND (? IS NULL OR client_id = ?)
+       ORDER BY tx_date DESC, id DESC`
+    )
+    .all(from, to, clientId, clientId);
+}));
+
+/** Every client holding pre-paid credit — the studio's liability, client by client. */
+api.get('/accounts', h(() =>
+  db
+    .prepare(
+      `SELECT * FROM (${CLIENT_LIST})
+       WHERE account_balance_cents <> 0
+       ORDER BY account_balance_cents DESC`
+    )
+    .all()
+));
+
+/**
+ * Loading funds, refunding them, or correcting a balance. Redemptions are not
+ * created here — they belong to a service, so they are written with it.
+ */
+api.post('/account-tx', h((req, res) => {
+  const b = req.body || {};
+  const type = str(b.tx_type, 'deposit').toLowerCase();
+  if (!ACCOUNT_TYPES.has(type)) throw bad(`tx_type must be one of: ${[...ACCOUNT_TYPES].join(', ')}`);
+  if (type === 'redeem') throw bad('Record account spending on the service itself, not here');
+
+  const clientId = requiredId(b.client_id, 'client_id');
+  if (!db.prepare(`SELECT 1 FROM clients WHERE id = ?`).get(clientId)) throw bad('Client not found');
+
+  const magnitude = int(b.amount_cents);
+  if (magnitude === 0) throw bad('Amount cannot be zero');
+  // Only an adjustment lets the caller choose the sign.
+  const amount = type === 'adjust' ? magnitude : type === 'refund' ? -Math.abs(magnitude) : Math.abs(magnitude);
+
+  const balance = accountBalance(clientId);
+  if (balance + amount < 0) {
+    throw bad(`That would overdraw the account. The balance is $${(balance / 100).toFixed(2)}.`);
+  }
+
+  const info = db
+    .prepare(
+      `INSERT INTO account_tx (tx_date, client_id, tx_type, amount_cents, payment_method, note)
+       VALUES (?, ?, ?, ?, ?, ?)`
+    )
+    .run(
+      date(b.tx_date, { required: true, field: 'tx_date' }),
+      clientId,
+      type,
+      amount,
+      type === 'deposit' || type === 'refund' ? str(b.payment_method, 'card').toLowerCase() : '',
+      str(b.note)
+    );
+  res.status(201).json(db.prepare(`SELECT * FROM (${ACCOUNT_LIST}) WHERE id = ?`).get(info.lastInsertRowid));
+}));
+
+api.delete('/account-tx/:id', h((req) => {
+  const id = int(req.params.id);
+  const row = db.prepare(`SELECT * FROM account_tx WHERE id = ?`).get(id);
+  if (!row) throw new HttpError(404, 'Not found');
+  if (row.service_log_id) {
+    throw bad('This credit was spent on a service. Edit or delete that service instead.');
+  }
+  // Removing a deposit must not leave the account overdrawn.
+  if (accountBalance(row.client_id) - row.amount_cents < 0) {
+    throw bad('Removing this would overdraw the account. Undo the spending that used it first.');
+  }
+  db.prepare(`DELETE FROM account_tx WHERE id = ?`).run(id);
+  return { deleted: true };
+}));
+
+/* ------------------------------------------------------------- service types */
+
+crud('/service-types', {
+  table: 'service_types',
+  orderBy: 'active DESC, name COLLATE NOCASE',
+  skipDelete: true,
+  parse: (b) => {
+    const name = str(b.name);
+    if (!name) throw bad('Service name is required');
+    const standard = int(b.default_price_cents);
+    const packagePrice = int(b.package_price_cents);
+    if (packagePrice < 0) throw bad('Package price cannot be negative');
+    if (packagePrice > standard && standard > 0) {
+      throw bad('The package price is higher than the standard price. Pre-paid clients should not pay more.');
+    }
+    return {
+      name,
+      default_price_cents: standard,
+      package_price_cents: packagePrice,
+      default_minutes: int(b.default_minutes, 60),
+      notes: str(b.notes),
+      active: bool(b.active),
+    };
+  },
+});
+
+api.delete('/service-types/:id', h((req) => {
+  const id = int(req.params.id);
+  const used = db.prepare(`SELECT COUNT(*) AS n FROM service_logs WHERE service_type_id = ?`).get(id).n;
+  if (used > 0) {
+    throw bad(`${used} logged service(s) use this type. Untick "Offered" to retire it instead.`);
+  }
+  const info = db.prepare(`DELETE FROM service_types WHERE id = ?`).run(id);
+  if (info.changes === 0) throw new HttpError(404, 'Not found');
+  return { deleted: true };
+}));
+
+/* --------------------------------------------------------------- service log */
+
+const SERVICE_LIST = `
+  SELECT s.*,
+         TRIM(c.first_name || ' ' || c.last_name)                AS client_name,
+         COALESCE(st.name, '(none)')                             AS service_type_name,
+         COALESCE((SELECT SUM(r.amount_cents) FROM gift_redemptions r
+                   WHERE r.service_log_id = s.id), 0)            AS gift_applied_cents,
+         COALESCE((SELECT -SUM(a.amount_cents) FROM account_tx a
+                   WHERE a.service_log_id = s.id AND a.tx_type = 'redeem'), 0) AS account_applied_cents,
+         COALESCE((SELECT SUM(-t.qty * t.unit_cost_cents) FROM inventory_tx t
+                   WHERE t.service_log_id = s.id AND t.tx_type = 'use'), 0) AS product_cost_cents
+  FROM service_logs s
+  JOIN clients c ON c.id = s.client_id
+  LEFT JOIN service_types st ON st.id = s.service_type_id`;
+
+const PAYMENT_METHODS = new Set(['cash', 'card', 'check', 'venmo', 'zelle', 'gift_certificate', 'other']);
+
+function parseService(b) {
+  const method = str(b.payment_method, 'card').toLowerCase();
+  if (!PAYMENT_METHODS.has(method)) throw bad(`Unknown payment method "${method}"`);
+  const rate = str(b.rate, 'standard').toLowerCase();
+  if (rate !== 'standard' && rate !== 'package') throw bad(`rate must be 'standard' or 'package'`);
+  return {
+    service_date: date(b.service_date, { required: true, field: 'service_date' }),
+    client_id: requiredId(b.client_id, 'client_id'),
+    service_type_id: nullableId(b.service_type_id),
+    price_cents: int(b.price_cents),
+    gratuity_cents: int(b.gratuity_cents),
+    payment_method: method,
+    rate,
+    notes: str(b.notes),
+  };
+}
+
+/**
+ * Side tables that hang off a service: a gift-certificate redemption and any
+ * back-bar product consumed. Rewritten wholesale on every save so an edit can
+ * never leave a stale redemption or stock movement behind.
+ */
+function writeServiceChildren(serviceId, body, data) {
+  db.prepare(`DELETE FROM gift_redemptions WHERE service_log_id = ?`).run(serviceId);
+  db.prepare(`DELETE FROM account_tx WHERE service_log_id = ? AND tx_type = 'redeem'`).run(serviceId);
+  db.prepare(`DELETE FROM inventory_tx WHERE service_log_id = ? AND tx_type = 'use'`).run(serviceId);
+
+  // Pre-paid credit spent on this visit. Checked after the delete above so an
+  // edit is measured against the balance excluding its own previous draw.
+  const accountApplied = int(body.account_applied_cents);
+  if (accountApplied > 0) {
+    const balance = accountBalance(data.client_id);
+    if (accountApplied > balance) {
+      throw bad(`That client's account only holds $${(balance / 100).toFixed(2)}.`);
+    }
+    if (accountApplied > data.price_cents) throw bad('Account credit applied cannot exceed the service price');
+    db.prepare(
+      `INSERT INTO account_tx (tx_date, client_id, tx_type, amount_cents, service_log_id, note)
+       VALUES (?, ?, 'redeem', ?, ?, ?)`
+    ).run(data.service_date, data.client_id, -accountApplied, serviceId, str(body.account_note));
+  }
+
+  const certId = nullableId(body.gift_certificate_id);
+  const applied = int(body.gift_applied_cents);
+  if (certId && applied > 0) {
+    const cert = db.prepare(`SELECT * FROM gift_certificate_balances WHERE id = ?`).get(certId);
+    if (!cert) throw bad('Gift certificate not found');
+    if (cert.voided_at) throw bad(`Gift certificate ${cert.code} has been voided`);
+    if (applied > cert.balance_cents) {
+      throw bad(
+        `Gift certificate ${cert.code} has only $${(cert.balance_cents / 100).toFixed(2)} left`
+      );
+    }
+    if (applied > data.price_cents) throw bad('Gift amount cannot exceed the service price');
+    if (applied + accountApplied > data.price_cents) {
+      throw bad('Gift card and account credit together exceed the service price');
+    }
+    db.prepare(
+      `INSERT INTO gift_redemptions (gift_certificate_id, service_log_id, redeem_date, amount_cents, note)
+       VALUES (?, ?, ?, ?, ?)`
+    ).run(certId, serviceId, data.service_date, applied, str(body.gift_note));
+  }
+
+  for (const row of body.products_used || []) {
+    const productId = nullableId(row.product_id);
+    const qty = num(row.qty);
+    if (!productId || qty <= 0) continue;
+    const product = db.prepare(`SELECT unit_cost_cents FROM products WHERE id = ?`).get(productId);
+    if (!product) throw bad('Product not found');
+    db.prepare(
+      `INSERT INTO inventory_tx (tx_date, product_id, tx_type, qty, unit_cost_cents, client_id, service_log_id, note)
+       VALUES (?, ?, 'use', ?, ?, ?, ?, ?)`
+    ).run(data.service_date, productId, -qty, product.unit_cost_cents, data.client_id, serviceId, str(row.note));
+  }
+}
+
+api.get('/services', h((req) => {
+  const { from, to } = range(req.query);
+  const clientId = nullableId(req.query.client_id);
+  return db
+    .prepare(
+      `SELECT * FROM (${SERVICE_LIST})
+       WHERE service_date BETWEEN ? AND ?
+         AND (? IS NULL OR client_id = ?)
+       ORDER BY service_date DESC, id DESC`
+    )
+    .all(from, to, clientId, clientId);
+}));
+
+/** What this client would be charged for this service, on each rate. */
+api.get('/services/quote', h((req) => {
+  const clientId = requiredId(req.query.client_id, 'client_id');
+  const typeId = nullableId(req.query.service_type_id);
+  const type = typeId ? db.prepare(`SELECT * FROM service_types WHERE id = ?`).get(typeId) : null;
+  const balance = accountBalance(clientId);
+  const packagePrice = type?.package_price_cents || 0;
+  return {
+    account_balance_cents: balance,
+    standard_price_cents: type?.default_price_cents ?? 0,
+    package_price_cents: packagePrice,
+    // A package rate is only offered when one is configured and the client has credit.
+    package_available: packagePrice > 0 && balance > 0,
+  };
+}));
+
+api.get('/services/:id', h((req) => {
+  const id = int(req.params.id);
+  const row = db.prepare(`SELECT * FROM (${SERVICE_LIST}) WHERE id = ?`).get(id);
+  if (!row) throw new HttpError(404, 'Not found');
+  row.products_used = db
+    .prepare(
+      `SELECT t.id, t.product_id, -t.qty AS qty, t.note, p.name AS product_name, p.unit
+       FROM inventory_tx t JOIN products p ON p.id = t.product_id
+       WHERE t.service_log_id = ? AND t.tx_type = 'use'`
+    )
+    .all(id);
+  row.redemption = db
+    .prepare(
+      `SELECT r.*, g.code FROM gift_redemptions r
+       JOIN gift_certificates g ON g.id = r.gift_certificate_id
+       WHERE r.service_log_id = ?`
+    )
+    .get(id);
+  return row;
+}));
+
+api.post('/services', h((req, res) => {
+  const body = req.body || {};
+  const created = db.transaction(() => {
+    const data = parseService(body);
+    const cols = Object.keys(data);
+    const info = db
+      .prepare(`INSERT INTO service_logs (${cols.join(', ')}) VALUES (${cols.map(() => '?').join(', ')})`)
+      .run(cols.map((c) => data[c]));
+    writeServiceChildren(info.lastInsertRowid, body, data);
+    return db.prepare(`SELECT * FROM (${SERVICE_LIST}) WHERE id = ?`).get(info.lastInsertRowid);
+  })();
+  res.status(201).json(created);
+}));
+
+api.put('/services/:id', h((req) => {
+  const id = int(req.params.id);
+  const body = req.body || {};
+  return db.transaction(() => {
+    const data = parseService(body);
+    const cols = Object.keys(data);
+    const info = db
+      .prepare(`UPDATE service_logs SET ${cols.map((c) => `${c} = ?`).join(', ')} WHERE id = ?`)
+      .run([...cols.map((c) => data[c]), id]);
+    if (info.changes === 0) throw new HttpError(404, 'Not found');
+    writeServiceChildren(id, body, data);
+    return db.prepare(`SELECT * FROM (${SERVICE_LIST}) WHERE id = ?`).get(id);
+  })();
+}));
+
+api.delete('/services/:id', h((req) => {
+  const id = int(req.params.id);
+  return db.transaction(() => {
+    // Gift value, account credit and product all go back where they came from.
+    db.prepare(`DELETE FROM gift_redemptions WHERE service_log_id = ?`).run(id);
+    db.prepare(`DELETE FROM account_tx WHERE service_log_id = ? AND tx_type = 'redeem'`).run(id);
+    db.prepare(`DELETE FROM inventory_tx WHERE service_log_id = ? AND tx_type = 'use'`).run(id);
+    const info = db.prepare(`DELETE FROM service_logs WHERE id = ?`).run(id);
+    if (info.changes === 0) throw new HttpError(404, 'Not found');
+    return { deleted: true };
+  })();
+}));
+
+/* ----------------------------------------------------------------- products */
+
+crud('/products', {
+  table: 'products',
+  listSql: `SELECT * FROM product_stock`,
+  orderBy: 'active DESC, name COLLATE NOCASE',
+  skipDelete: true,
+  parse: (b) => {
+    const name = str(b.name);
+    if (!name) throw bad('Product name is required');
+    return {
+      name,
+      sku: str(b.sku),
+      category: str(b.category),
+      unit: str(b.unit, 'each'),
+      reorder_level: num(b.reorder_level),
+      unit_cost_cents: int(b.unit_cost_cents),
+      retail_price_cents: int(b.retail_price_cents),
+      supplier: str(b.supplier),
+      notes: str(b.notes),
+      active: bool(b.active),
+    };
+  },
+});
+
+api.delete('/products/:id', h((req) => {
+  const id = int(req.params.id);
+  const used = db.prepare(`SELECT COUNT(*) AS n FROM inventory_tx WHERE product_id = ?`).get(id).n;
+  if (used > 0) {
+    throw bad(`This product has ${used} stock movements. Mark it inactive instead of deleting it.`);
+  }
+  const info = db.prepare(`DELETE FROM products WHERE id = ?`).run(id);
+  if (info.changes === 0) throw new HttpError(404, 'Not found');
+  return { deleted: true };
+}));
+
+const TX_TYPES = new Set(['purchase', 'sale', 'use', 'adjust', 'waste']);
+/** Movements that must reduce stock; the UI sends a positive qty and we sign it here. */
+const OUTBOUND = new Set(['sale', 'use', 'waste']);
+
+const INVENTORY_LIST = `
+  SELECT t.*, p.name AS product_name, p.unit,
+         TRIM(c.first_name || ' ' || c.last_name) AS client_name
+  FROM inventory_tx t
+  JOIN products p ON p.id = t.product_id
+  LEFT JOIN clients c ON c.id = t.client_id`;
+
+api.get('/inventory-tx', h((req) => {
+  const { from, to } = range(req.query);
+  const productId = nullableId(req.query.product_id);
+  return db
+    .prepare(
+      `SELECT * FROM (${INVENTORY_LIST})
+       WHERE tx_date BETWEEN ? AND ? AND (? IS NULL OR product_id = ?)
+       ORDER BY tx_date DESC, id DESC`
+    )
+    .all(from, to, productId, productId);
+}));
+
+api.post('/inventory-tx', h((req, res) => {
+  const b = req.body || {};
+  const type = str(b.tx_type).toLowerCase();
+  if (!TX_TYPES.has(type)) throw bad(`tx_type must be one of: ${[...TX_TYPES].join(', ')}`);
+
+  const productId = requiredId(b.product_id, 'product_id');
+  const product = db.prepare(`SELECT * FROM products WHERE id = ?`).get(productId);
+  if (!product) throw bad('Product not found');
+
+  const magnitude = num(b.qty);
+  if (magnitude === 0) throw bad('Quantity cannot be zero');
+  // 'adjust' is the only type where the caller controls the sign.
+  const qty = type === 'adjust' ? magnitude : OUTBOUND.has(type) ? -Math.abs(magnitude) : Math.abs(magnitude);
+
+  const info = db
+    .prepare(
+      `INSERT INTO inventory_tx
+         (tx_date, product_id, tx_type, qty, unit_cost_cents, unit_price_cents, client_id, note)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
+    )
+    .run(
+      date(b.tx_date, { required: true, field: 'tx_date' }),
+      productId,
+      type,
+      qty,
+      int(b.unit_cost_cents, product.unit_cost_cents),
+      int(b.unit_price_cents, type === 'sale' ? product.retail_price_cents : 0),
+      nullableId(b.client_id),
+      str(b.note)
+    );
+  res.status(201).json(db.prepare(`SELECT * FROM (${INVENTORY_LIST}) WHERE id = ?`).get(info.lastInsertRowid));
+}));
+
+api.delete('/inventory-tx/:id', h((req) => {
+  const info = db.prepare(`DELETE FROM inventory_tx WHERE id = ?`).run(int(req.params.id));
+  if (info.changes === 0) throw new HttpError(404, 'Not found');
+  return { deleted: true };
+}));
+
+/* ------------------------------------------------------- gift certificates */
+
+function nextGiftCode() {
+  const year = new Date().getFullYear();
+  for (let attempt = 0; attempt < 50; attempt++) {
+    const code = `GC${year}-${Math.random().toString(36).slice(2, 7).toUpperCase()}`;
+    if (!db.prepare(`SELECT 1 FROM gift_certificates WHERE code = ?`).get(code)) return code;
+  }
+  throw new HttpError(500, 'Could not generate a unique gift certificate code');
+}
+
+crud('/gift-certificates', {
+  table: 'gift_certificates',
+  listSql: `SELECT * FROM gift_certificate_balances`,
+  orderBy: 'issue_date DESC, id DESC',
+  skipDelete: true,
+  parse: (b) => {
+    const face = int(b.face_value_cents);
+    if (face <= 0) throw bad('Face value must be greater than zero');
+    return {
+      code: str(b.code) || nextGiftCode(),
+      issue_date: date(b.issue_date, { required: true, field: 'issue_date' }),
+      expires_on: date(b.expires_on, { field: 'expires_on' }),
+      face_value_cents: face,
+      amount_paid_cents: int(b.amount_paid_cents, face),
+      payment_method: str(b.payment_method, 'card').toLowerCase(),
+      purchaser_name: str(b.purchaser_name),
+      purchaser_client_id: nullableId(b.purchaser_client_id),
+      recipient_name: str(b.recipient_name),
+      recipient_client_id: nullableId(b.recipient_client_id),
+      notes: str(b.notes),
+      voided_at: str(b.voided_at) || null,
+    };
+  },
+});
+
+api.delete('/gift-certificates/:id', h((req) => {
+  const id = int(req.params.id);
+  const redeemed = db
+    .prepare(`SELECT COUNT(*) AS n FROM gift_redemptions WHERE gift_certificate_id = ?`)
+    .get(id).n;
+  if (redeemed > 0) throw bad('This certificate has redemptions. Void it instead of deleting it.');
+  const info = db.prepare(`DELETE FROM gift_certificates WHERE id = ?`).run(id);
+  if (info.changes === 0) throw new HttpError(404, 'Not found');
+  return { deleted: true };
+}));
+
+/** Toggle void. Voiding leaves history intact but blocks further redemption. */
+api.post('/gift-certificates/:id/void', h((req) => {
+  const id = int(req.params.id);
+  const voided = bool(req.body?.voided, 1);
+  const info = db
+    .prepare(`UPDATE gift_certificates SET voided_at = ? WHERE id = ?`)
+    .run(voided ? localDate() : null, id);
+  if (info.changes === 0) throw new HttpError(404, 'Not found');
+  return db.prepare(`SELECT * FROM gift_certificate_balances WHERE id = ?`).get(id);
+}));
+
+/** Standalone redemption, for value taken against retail or without a logged service. */
+api.post('/gift-certificates/:id/redeem', h((req, res) => {
+  const id = int(req.params.id);
+  const amount = int(req.body?.amount_cents);
+  if (amount <= 0) throw bad('Redemption amount must be greater than zero');
+  const cert = db.prepare(`SELECT * FROM gift_certificate_balances WHERE id = ?`).get(id);
+  if (!cert) throw new HttpError(404, 'Gift certificate not found');
+  if (cert.voided_at) throw bad('This certificate has been voided');
+  if (amount > cert.balance_cents) {
+    throw bad(`Only $${(cert.balance_cents / 100).toFixed(2)} remains on ${cert.code}`);
+  }
+  db.prepare(
+    `INSERT INTO gift_redemptions (gift_certificate_id, service_log_id, redeem_date, amount_cents, note)
+     VALUES (?, NULL, ?, ?, ?)`
+  ).run(id, date(req.body?.redeem_date, { required: true, field: 'redeem_date' }), amount, str(req.body?.note));
+  res.status(201).json(db.prepare(`SELECT * FROM gift_certificate_balances WHERE id = ?`).get(id));
+}));
+
+api.get('/gift-certificates/:id/redemptions', h((req) =>
+  db
+    .prepare(
+      `SELECT r.*, s.service_date, TRIM(c.first_name || ' ' || c.last_name) AS client_name
+       FROM gift_redemptions r
+       LEFT JOIN service_logs s ON s.id = r.service_log_id
+       LEFT JOIN clients c ON c.id = s.client_id
+       WHERE r.gift_certificate_id = ?
+       ORDER BY r.redeem_date DESC, r.id DESC`
+    )
+    .all(int(req.params.id))
+));
+
+api.delete('/gift-redemptions/:id', h((req) => {
+  const info = db.prepare(`DELETE FROM gift_redemptions WHERE id = ?`).run(int(req.params.id));
+  if (info.changes === 0) throw new HttpError(404, 'Not found');
+  return { deleted: true };
+}));
+
+/* ----------------------------------------------------------------- expenses */
+
+crud('/expenses', {
+  table: 'expenses',
+  orderBy: 'expense_date DESC, id DESC',
+  parse: (b) => ({
+    expense_date: date(b.expense_date, { required: true, field: 'expense_date' }),
+    category: str(b.category, 'Other'),
+    vendor: str(b.vendor),
+    amount_cents: int(b.amount_cents),
+    note: str(b.note),
+  }),
+});
+
+/* ------------------------------------------------------------------ reports */
+
+const scalar = (sql, ...params) => db.prepare(sql).get(...params)?.v ?? 0;
+
+/**
+ * One period's books on two bases, because they answer different questions:
+ *   earned  — revenue recognised when the service is performed (true profitability)
+ *   cash    — money that actually moved (what hit the bank)
+ * A gift certificate is cash on the day it sells and revenue on the day it is used.
+ */
+function summary(from, to) {
+  const serviceRevenue = scalar(
+    `SELECT COALESCE(SUM(price_cents), 0) v FROM service_logs WHERE service_date BETWEEN ? AND ?`, from, to);
+  const gratuities = scalar(
+    `SELECT COALESCE(SUM(gratuity_cents), 0) v FROM service_logs WHERE service_date BETWEEN ? AND ?`, from, to);
+  const visits = scalar(
+    `SELECT COUNT(*) v FROM service_logs WHERE service_date BETWEEN ? AND ?`, from, to);
+  const uniqueClients = scalar(
+    `SELECT COUNT(DISTINCT client_id) v FROM service_logs WHERE service_date BETWEEN ? AND ?`, from, to);
+
+  const retailRevenue = scalar(
+    `SELECT COALESCE(SUM(-qty * unit_price_cents), 0) v FROM inventory_tx
+     WHERE tx_type = 'sale' AND tx_date BETWEEN ? AND ?`, from, to);
+  const retailCogs = scalar(
+    `SELECT COALESCE(SUM(-qty * unit_cost_cents), 0) v FROM inventory_tx
+     WHERE tx_type = 'sale' AND tx_date BETWEEN ? AND ?`, from, to);
+  const backBarCost = scalar(
+    `SELECT COALESCE(SUM(-qty * unit_cost_cents), 0) v FROM inventory_tx
+     WHERE tx_type = 'use' AND tx_date BETWEEN ? AND ?`, from, to);
+  const wasteCost = scalar(
+    `SELECT COALESCE(SUM(-qty * unit_cost_cents), 0) v FROM inventory_tx
+     WHERE tx_type = 'waste' AND tx_date BETWEEN ? AND ?`, from, to);
+  const inventoryPurchases = scalar(
+    `SELECT COALESCE(SUM(qty * unit_cost_cents), 0) v FROM inventory_tx
+     WHERE tx_type = 'purchase' AND tx_date BETWEEN ? AND ?`, from, to);
+
+  const operatingExpenses = scalar(
+    `SELECT COALESCE(SUM(amount_cents), 0) v FROM expenses WHERE expense_date BETWEEN ? AND ?`, from, to);
+
+  const giftSoldCash = scalar(
+    `SELECT COALESCE(SUM(amount_paid_cents), 0) v FROM gift_certificates
+     WHERE voided_at IS NULL AND issue_date BETWEEN ? AND ?`, from, to);
+  const giftFaceIssued = scalar(
+    `SELECT COALESCE(SUM(face_value_cents), 0) v FROM gift_certificates
+     WHERE voided_at IS NULL AND issue_date BETWEEN ? AND ?`, from, to);
+  const giftRedeemed = scalar(
+    `SELECT COALESCE(SUM(amount_cents), 0) v FROM gift_redemptions WHERE redeem_date BETWEEN ? AND ?`, from, to);
+  // Liability as of the end of the period, not just within it.
+  const giftOutstanding =
+    scalar(`SELECT COALESCE(SUM(face_value_cents), 0) v FROM gift_certificates
+            WHERE voided_at IS NULL AND issue_date <= ?`, to) -
+    scalar(`SELECT COALESCE(SUM(amount_cents), 0) v FROM gift_redemptions WHERE redeem_date <= ?`, to);
+
+  // Pre-paid client credit behaves exactly like a gift card: cash when loaded,
+  // revenue when spent, a liability in between.
+  const accountLoaded = scalar(
+    `SELECT COALESCE(SUM(amount_cents), 0) v FROM account_tx
+     WHERE tx_type = 'deposit' AND tx_date BETWEEN ? AND ?`, from, to);
+  const accountRedeemed = -scalar(
+    `SELECT COALESCE(SUM(amount_cents), 0) v FROM account_tx
+     WHERE tx_type = 'redeem' AND tx_date BETWEEN ? AND ?`, from, to);
+  const accountRefunded = -scalar(
+    `SELECT COALESCE(SUM(amount_cents), 0) v FROM account_tx
+     WHERE tx_type = 'refund' AND tx_date BETWEEN ? AND ?`, from, to);
+  const accountOutstanding = scalar(
+    `SELECT COALESCE(SUM(amount_cents), 0) v FROM account_tx WHERE tx_date <= ?`, to);
+
+  const packageRevenue = scalar(
+    `SELECT COALESCE(SUM(price_cents), 0) v FROM service_logs
+     WHERE rate = 'package' AND service_date BETWEEN ? AND ?`, from, to);
+  const packageVisits = scalar(
+    `SELECT COUNT(*) v FROM service_logs
+     WHERE rate = 'package' AND service_date BETWEEN ? AND ?`, from, to);
+
+  const cogs = retailCogs + backBarCost + wasteCost;
+  const revenueEarned = serviceRevenue + retailRevenue + gratuities;
+  const netIncome = revenueEarned - cogs - operatingExpenses;
+
+  // Cash in: what clients actually paid today. Value funded by a gift card or by
+  // pre-paid credit was collected earlier, so it is netted out of service cash
+  // and counted on its own line when it was loaded.
+  const cashFromServices = serviceRevenue + gratuities - giftRedeemed - accountRedeemed;
+  const cashIn = cashFromServices + retailRevenue + giftSoldCash + accountLoaded;
+  const cashOut = inventoryPurchases + operatingExpenses + accountRefunded;
+
+  const inventoryValue = scalar(
+    `SELECT COALESCE(SUM(s.qty_on_hand * s.unit_cost_cents), 0) v FROM product_stock s`);
+
+  return {
+    from,
+    to,
+    visits,
+    unique_clients: uniqueClients,
+    avg_ticket_cents: visits ? Math.round((serviceRevenue + gratuities) / visits) : 0,
+    earned: {
+      service_revenue_cents: serviceRevenue,
+      retail_revenue_cents: retailRevenue,
+      gratuities_cents: gratuities,
+      total_revenue_cents: revenueEarned,
+      retail_cogs_cents: retailCogs,
+      back_bar_cost_cents: backBarCost,
+      waste_cost_cents: wasteCost,
+      cogs_cents: cogs,
+      gross_profit_cents: revenueEarned - cogs,
+      operating_expenses_cents: operatingExpenses,
+      net_income_cents: netIncome,
+      margin_pct: revenueEarned ? Math.round((netIncome / revenueEarned) * 1000) / 10 : 0,
+    },
+    cash: {
+      from_services_cents: cashFromServices,
+      from_retail_cents: retailRevenue,
+      from_gift_sales_cents: giftSoldCash,
+      from_account_loads_cents: accountLoaded,
+      cash_in_cents: cashIn,
+      inventory_purchases_cents: inventoryPurchases,
+      operating_expenses_cents: operatingExpenses,
+      account_refunds_cents: accountRefunded,
+      cash_out_cents: cashOut,
+      net_cash_cents: cashIn - cashOut,
+    },
+    client_accounts: {
+      loaded_cents: accountLoaded,
+      redeemed_cents: accountRedeemed,
+      refunded_cents: accountRefunded,
+      outstanding_liability_cents: accountOutstanding,
+      package_revenue_cents: packageRevenue,
+      package_visits: packageVisits,
+    },
+    gift_certificates: {
+      face_issued_cents: giftFaceIssued,
+      cash_collected_cents: giftSoldCash,
+      redeemed_cents: giftRedeemed,
+      outstanding_liability_cents: giftOutstanding,
+    },
+    inventory_value_cents: inventoryValue,
+  };
+}
+
+api.get('/reports/summary', h((req) => {
+  const { from, to } = range(req.query);
+  return summary(from, to);
+}));
+
+api.get('/reports/by-service-type', h((req) => {
+  const { from, to } = range(req.query);
+  return db
+    .prepare(
+      `SELECT COALESCE(st.name, '(none)') AS name,
+              COUNT(*)                     AS visits,
+              SUM(s.price_cents)           AS revenue_cents,
+              SUM(s.gratuity_cents)        AS gratuity_cents,
+              CAST(ROUND(AVG(s.price_cents)) AS INTEGER) AS avg_price_cents
+       FROM service_logs s
+       LEFT JOIN service_types st ON st.id = s.service_type_id
+       WHERE s.service_date BETWEEN ? AND ?
+       GROUP BY name ORDER BY revenue_cents DESC`
+    )
+    .all(from, to);
+}));
+
+/** Standard versus package pricing, with each service's current standard rate
+ *  alongside so the cost of the package discount is visible. */
+api.get('/reports/by-rate', h((req) => {
+  const { from, to } = range(req.query);
+  return db
+    .prepare(
+      `SELECT COALESCE(st.name, '(none)')                  AS name,
+              s.rate                                       AS rate,
+              COUNT(*)                                     AS visits,
+              SUM(s.price_cents)                           AS revenue_cents,
+              CAST(ROUND(AVG(s.price_cents)) AS INTEGER)   AS avg_price_cents,
+              COALESCE(st.default_price_cents, 0)          AS standard_price_cents,
+              COALESCE(st.package_price_cents, 0)          AS package_price_cents
+       FROM service_logs s
+       LEFT JOIN service_types st ON st.id = s.service_type_id
+       WHERE s.service_date BETWEEN ? AND ?
+       GROUP BY name, s.rate
+       ORDER BY name, s.rate`
+    )
+    .all(from, to);
+}));
+
+api.get('/reports/by-payment-method', h((req) => {
+  const { from, to } = range(req.query);
+  return db
+    .prepare(
+      `SELECT payment_method, COUNT(*) AS visits,
+              SUM(price_cents + gratuity_cents) AS total_cents
+       FROM service_logs WHERE service_date BETWEEN ? AND ?
+       GROUP BY payment_method ORDER BY total_cents DESC`
+    )
+    .all(from, to);
+}));
+
+api.get('/reports/expenses-by-category', h((req) => {
+  const { from, to } = range(req.query);
+  return db
+    .prepare(
+      `SELECT category, COUNT(*) AS count, SUM(amount_cents) AS total_cents
+       FROM expenses WHERE expense_date BETWEEN ? AND ?
+       GROUP BY category ORDER BY total_cents DESC`
+    )
+    .all(from, to);
+}));
+
+api.get('/reports/top-clients', h((req) => {
+  const { from, to } = range(req.query);
+  return db
+    .prepare(
+      `SELECT c.id, TRIM(c.first_name || ' ' || c.last_name) AS client_name,
+              COUNT(*) AS visits,
+              SUM(s.price_cents + s.gratuity_cents) AS total_cents,
+              MAX(s.service_date) AS last_visit
+       FROM service_logs s JOIN clients c ON c.id = s.client_id
+       WHERE s.service_date BETWEEN ? AND ?
+       GROUP BY c.id ORDER BY total_cents DESC LIMIT ?`
+    )
+    .all(from, to, int(req.query.limit, 10));
+}));
+
+/** Month-by-month trend, so the dashboard can chart the year. */
+api.get('/reports/monthly', h((req) => {
+  const { from, to } = range(req.query);
+  const months = db
+    .prepare(
+      `SELECT DISTINCT m FROM (
+         SELECT substr(service_date, 1, 7) m FROM service_logs WHERE service_date BETWEEN ? AND ?
+         UNION SELECT substr(tx_date, 1, 7) FROM inventory_tx WHERE tx_date BETWEEN ? AND ?
+         UNION SELECT substr(expense_date, 1, 7) FROM expenses WHERE expense_date BETWEEN ? AND ?
+         UNION SELECT substr(issue_date, 1, 7) FROM gift_certificates WHERE issue_date BETWEEN ? AND ?
+       ) ORDER BY m`
+    )
+    .all(from, to, from, to, from, to, from, to)
+    .map((r) => r.m);
+
+  return months.map((m) => {
+    const s = summary(`${m}-01`, `${m}-31`);
+    return {
+      month: m,
+      visits: s.visits,
+      revenue_cents: s.earned.total_revenue_cents,
+      expenses_cents: s.earned.cogs_cents + s.earned.operating_expenses_cents,
+      net_income_cents: s.earned.net_income_cents,
+      net_cash_cents: s.cash.net_cash_cents,
+    };
+  });
+}));
+
+/** Landing page: today, this month, this year, plus things needing attention. */
+api.get('/reports/dashboard', h(() => {
+  const today = localDate();
+  const month = today.slice(0, 7);
+  const year = today.slice(0, 4);
+  return {
+    today,
+    today_summary: summary(today, today),
+    month_summary: summary(`${month}-01`, `${month}-31`),
+    year_summary: summary(`${year}-01-01`, `${year}-12-31`),
+    low_stock: db
+      .prepare(
+        // Negative stock always surfaces, even with no reorder level set: it means
+        // product was used that was never recorded as received.
+        `SELECT id, name, unit, qty_on_hand, reorder_level, supplier
+         FROM product_stock
+         WHERE active = 1
+           AND (qty_on_hand < 0 OR (reorder_level > 0 AND qty_on_hand <= reorder_level))
+         ORDER BY (qty_on_hand - reorder_level), name`
+      )
+      .all(),
+    outstanding_gifts: db
+      .prepare(
+        `SELECT * FROM gift_certificate_balances
+         WHERE voided_at IS NULL AND balance_cents > 0
+         ORDER BY COALESCE(expires_on, '9999-12-31'), issue_date`
+      )
+      .all(),
+    expiring_gifts: db
+      .prepare(
+        `SELECT * FROM gift_certificate_balances
+         WHERE voided_at IS NULL AND balance_cents > 0
+           AND expires_on IS NOT NULL AND expires_on <= ?
+         ORDER BY expires_on`
+      )
+      .all(localDate(60)),
+    recent_services: db
+      .prepare(`SELECT * FROM (${SERVICE_LIST}) ORDER BY service_date DESC, id DESC LIMIT 8`)
+      .all(),
+    client_accounts: db
+      .prepare(
+        `SELECT * FROM (${CLIENT_LIST})
+         WHERE account_balance_cents <> 0
+         ORDER BY account_balance_cents DESC`
+      )
+      .all(),
+    lapsed_clients: db
+      .prepare(
+        `SELECT * FROM (${CLIENT_LIST})
+         WHERE active = 1 AND visit_count > 0 AND last_visit < ?
+         ORDER BY last_visit`
+      )
+      .all(localDate(-90)),
+  };
+}));
+
+/* -------------------------------------------------------------------- export */
+
+const CSV_SOURCES = {
+  clients: () => db.prepare(`SELECT * FROM (${CLIENT_LIST}) ORDER BY last_name, first_name`).all(),
+  services: () => db.prepare(`SELECT * FROM (${SERVICE_LIST}) ORDER BY service_date`).all(),
+  products: () => db.prepare(`SELECT * FROM product_stock ORDER BY name`).all(),
+  'inventory-tx': () => db.prepare(`SELECT * FROM (${INVENTORY_LIST}) ORDER BY tx_date`).all(),
+  'gift-certificates': () => db.prepare(`SELECT * FROM gift_certificate_balances ORDER BY issue_date`).all(),
+  'account-tx': () => db.prepare(`SELECT * FROM (${ACCOUNT_LIST}) ORDER BY tx_date`).all(),
+  expenses: () => db.prepare(`SELECT * FROM expenses ORDER BY expense_date`).all(),
+};
+
+const csvCell = (v) => {
+  if (v === null || v === undefined) return '';
+  const s = String(v);
+  return /[",\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
+};
+
+api.get('/export/:what.csv', h((req, res) => {
+  const source = CSV_SOURCES[req.params.what];
+  if (!source) throw new HttpError(404, `Nothing to export called "${req.params.what}"`);
+  const rows = source();
+  const cols = rows.length ? Object.keys(rows[0]) : [];
+  const body = [cols.join(','), ...rows.map((r) => cols.map((c) => csvCell(r[c])).join(','))].join('\n');
+  res.type('text/csv').attachment(`${req.params.what}.csv`).send(body);
+}));
+
+/* ------------------------------------------------------------- error handler */
+
+api.use((err, _req, res, _next) => {
+  const status = err.status || 500;
+  if (status >= 500) console.error(err);
+  res.status(status).json({ error: err.message || 'Server error' });
+});

@@ -1,0 +1,41 @@
+# Paste this into TrueNAS SCALE → Apps → Discover Apps → Custom App → Install
+# via YAML, after building the image on the NAS (see README, "Running on
+# TrueNAS SCALE").
+#
+# Change POOL to your pool name before installing.
+
+services:
+  beautyreborn:
+    image: beautyreborn:1
+    container_name: beautyreborn
+    restart: unless-stopped
+
+    ports:
+      # host:container — pick any free host port.
+      - "4000:4000"
+
+    environment:
+      TZ: America/Chicago
+
+    # The image runs as the unprivileged `node` user, uid 1000. The dataset below
+    # has to be writable by that uid — see the chown step in the README.
+    user: "1000:1000"
+
+    volumes:
+      # Must be a local ZFS dataset. SQLite needs real file locking, so never
+      # point this at an NFS or SMB share.
+      - /mnt/POOL/apps/beautyreborn/data:/data
+
+    # Nothing in the app writes outside /data.
+    read_only: true
+    tmpfs:
+      - /tmp
+    security_opt:
+      - no-new-privileges:true
+
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:4000/login').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s

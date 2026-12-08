@@ -1,0 +1,111 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Sign in — BeautyReborn</title>
+  <link rel="stylesheet" href="/styles.css">
+  <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><text y='26' font-size='26'>🌿</text></svg>">
+  <style>
+    body { display: grid; place-items: center; min-height: 100vh; padding: 24px; }
+    .signin { width: 100%; max-width: 380px; }
+    .signin .brand { justify-content: center; margin-bottom: 18px; font-size: 20px; }
+    .signin form { display: flex; flex-direction: column; gap: 12px; }
+    .signin button { width: 100%; padding: 9px; }
+    .signin .msg { font-size: 13px; }
+    .signin .msg.err { color: var(--critical); }
+  </style>
+</head>
+<body>
+  <div class="signin">
+    <div class="brand">
+      <span class="brand-mark">🌿</span>
+      <span class="brand-text">Beauty<strong>Reborn</strong></span>
+    </div>
+    <div class="card">
+      <h2 id="heading">Sign in</h2>
+      <p id="blurb" class="hint" style="margin:6px 0 14px"></p>
+      <form id="form">
+        <label class="field">
+          <span id="pw-label">Password</span>
+          <input id="password" type="password" autocomplete="current-password" required autofocus>
+        </label>
+        <label class="field" id="confirm-field" hidden>
+          Confirm password
+          <input id="confirm" type="password" autocomplete="new-password">
+        </label>
+        <button id="submit" type="submit">Sign in</button>
+        <div id="msg" class="msg"></div>
+      </form>
+    </div>
+  </div>
+
+  <!-- BR_AUTH_FLAG -->
+  <script type="module">
+    const $ = (id) => document.getElementById(id);
+    const msg = $('msg');
+
+    /* Which screen to show is decided by the server and baked into the page, so
+       it cannot be got wrong by a failed request. The fetch is only a fallback
+       for opening this file outside the app; if even that fails we offer sign-in,
+       never setup — wrongly offering to create a password on an instance that
+       already has one is alarming, and the server would refuse it anyway. */
+    let setup = window.__AUTH_SETUP__;
+    if (typeof setup !== 'boolean') {
+      try {
+        const status = await fetch('/api/auth/status', { cache: 'no-store' }).then((r) => r.json());
+        setup = !status.password_set;
+      } catch {
+        setup = false;
+        msg.textContent = 'Could not reach the server. Try reloading.';
+        msg.className = 'msg err';
+      }
+    }
+
+    if (setup) {
+      $('heading').textContent = 'Create a password';
+      $('blurb').textContent =
+        'This instance is reachable over the network, so it needs a password before anyone can use it. '
+        + 'Pick something at least 8 characters — this is the only account.';
+      $('pw-label').textContent = 'New password';
+      $('password').setAttribute('autocomplete', 'new-password');
+      $('confirm-field').hidden = false;
+      $('confirm').required = true;
+      $('submit').textContent = 'Create password and continue';
+    } else {
+      $('blurb').textContent = 'Enter the owner password for this studio.';
+    }
+
+    $('form').addEventListener('submit', async (e) => {
+      e.preventDefault();
+      msg.textContent = '';
+      msg.className = 'msg';
+      const password = $('password').value;
+
+      if (setup && password !== $('confirm').value) {
+        msg.textContent = 'Those two passwords do not match.';
+        msg.className = 'msg err';
+        return;
+      }
+
+      $('submit').disabled = true;
+      try {
+        const res = await fetch(setup ? '/api/auth/setup' : '/api/auth/login', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ password }),
+        });
+        const body = await res.json().catch(() => ({}));
+        if (!res.ok) throw new Error(body.error || `${res.status} ${res.statusText}`);
+        location.replace('/');
+      } catch (err) {
+        msg.textContent = err.message;
+        msg.className = 'msg err';
+        $('password').select();
+      } finally {
+        $('submit').disabled = false;
+      }
+    });
+  </script>
+</body>
+</html>

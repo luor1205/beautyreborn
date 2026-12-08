@@ -1,0 +1,447 @@
+/* End-to-end test. Drives the real UI in headless Chrome over the DevTools
+   Protocol: opens each modal form, fills it, submits it, and checks the server
+   actually recorded the row.
+
+   Needs the app running (`npm start`) against a database seeded with demo data
+   (`npm run seed`), since it reuses the demo gift cards. Run it with:
+
+     npm run test:ui
+
+   Node's WebSocket client is still flagged on Node 21, hence the flag in the
+   npm script. */
+import { spawn } from 'node:child_process';
+import { existsSync, mkdtempSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { setTimeout as sleep } from 'node:timers/promises';
+
+const CHROME_CANDIDATES = [
+  process.env.CHROME_PATH,
+  '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
+  '/Applications/Chromium.app/Contents/MacOS/Chromium',
+  '/usr/bin/google-chrome',
+  '/usr/bin/chromium',
+].filter(Boolean);
+
+const CHROME = CHROME_CANDIDATES.find((p) => existsSync(p));
+if (!CHROME) {
+  console.log('Skipping UI test: no Chrome found. Set CHROME_PATH to run it.');
+  process.exit(0);
+}
+
+/** Which instance to drive, and the password to use if it asks for one. */
+const BASE = process.env.BR_URL || 'http://127.0.0.1:4000';
+const PASSWORD = process.env.BR_TEST_PASSWORD || 'test-password-1234';
+
+const PORT = 9335;
+const chrome = spawn(CHROME, [
+  '--headless=new', '--disable-gpu', `--remote-debugging-port=${PORT}`,
+  `--user-data-dir=${mkdtempSync(join(tmpdir(), 'br-ui-'))}`, 'about:blank',
+], { stdio: 'ignore' });
+
+let ws, id = 0;
+const pending = new Map();
+const send = (method, params = {}) =>
+  new Promise((res, rej) => { pending.set(++id, { res, rej }); ws.send(JSON.stringify({ id, method, params })); });
+
+async function connect() {
+  for (let i = 0; i < 60; i++) {
+    try {
+      const list = await (await fetch(`http://127.0.0.1:${PORT}/json/list`)).json();
+      const page = list.find((t) => t.type === 'page');
+      if (page) {
+        ws = new WebSocket(page.webSocketDebuggerUrl);
+        await new Promise((r) => { ws.onopen = r; });
+        ws.onmessage = (e) => {
+          const msg = JSON.parse(e.data);
+          const p = pending.get(msg.id);
+          if (!p) return;
+          pending.delete(msg.id);
+          msg.error ? p.rej(new Error(JSON.stringify(msg.error))) : p.res(msg.result);
+        };
+        return;
+      }
+    } catch {}
+    await sleep(250);
+  }
+  throw new Error('could not attach to Chrome');
+}
+
+async function js(expression) {
+  const r = await send('Runtime.evaluate', { expression, awaitPromise: true, returnByValue: true });
+  if (r.exceptionDetails) throw new Error(r.exceptionDetails.exception?.description || 'eval failed');
+  return r.result.value;
+}
+
+const goto = async (hash) => {
+  await js(`location.hash = ${JSON.stringify(hash)}`);
+  await sleep(1200);
+};
+
+/** Click a button by its visible text. */
+const click = (text, scope = 'document') =>
+  js(`(() => {
+    const btns = [...${scope}.querySelectorAll('button, a')];
+    const hit = btns.find(b => b.textContent.trim() === ${JSON.stringify(text)});
+    if (!hit) throw new Error('no clickable "' + ${JSON.stringify(text)} + '"');
+    hit.click(); return true;
+  })()`);
+
+const setField = (label, value) =>
+  js(`(() => {
+    const field = [...document.querySelectorAll('#modal-root label.field')]
+      .find(l => l.textContent.trim().startsWith(${JSON.stringify(label)}));
+    if (!field) throw new Error('no field "' + ${JSON.stringify(label)} + '" — have: ' +
+      [...document.querySelectorAll('#modal-root label.field')].map(l=>l.textContent.trim().slice(0,28)).join(' | '));
+    const input = field.querySelector('input, select, textarea');
+    const want = ${JSON.stringify(String(value))};
+    input.value = want;
+    // A select silently ignores a value with no matching option, which would
+    // otherwise show up as a confusing failure much later.
+    if (input.value !== want) {
+      throw new Error('field "' + ${JSON.stringify(label)} + '" rejected "' + want + '"; options: ' +
+        [...(input.options || [])].map(o => o.value + '=' + o.textContent.slice(0, 20)).join(' , '));
+    }
+    input.dispatchEvent(new Event('change', { bubbles: true }));
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+    return input.value;
+  })()`);
+
+const modalError = () => js(`(() => {
+  const e = document.querySelector('#modal-root .form-error');
+  return e && e.style.display !== 'none' ? e.textContent : null;
+})()`);
+
+const modalOpen = () => js(`!!document.querySelector('#modal-root .modal')`);
+
+const results = [];
+const check = (name, ok, detail = '') => {
+  results.push({ name, ok, detail });
+  console.log(`${ok ? 'PASS' : 'FAIL'}  ${name}${detail ? ` — ${detail}` : ''}`);
+};
+
+const apiGet = (p) => js(`fetch('/api${p}').then(r => r.json())`);
+
+try {
+  await connect();
+  await send('Runtime.enable');
+  await send('Page.enable');
+  await send('Page.navigate', { url: `${BASE}/` });
+  await sleep(1500);
+
+  /* 0. Sign in if this instance is protected. A fresh network-exposed instance
+        shows the create-a-password screen; an existing one shows sign-in. */
+  let isProtected = false;
+  if (await js(`location.pathname === '/login'`)) {
+    isProtected = true;
+    const setup = await js(`document.getElementById('heading').textContent.includes('Create')`);
+    await js(`document.getElementById('password').value = ${JSON.stringify(PASSWORD)}`);
+    if (setup) await js(`document.getElementById('confirm').value = ${JSON.stringify(PASSWORD)}`);
+    await js(`document.getElementById('form').dispatchEvent(new Event('submit', {cancelable:true, bubbles:true}))`);
+    await sleep(1500);
+    check(setup ? 'first-run password screen signs you in' : 'sign-in works',
+      await js(`location.pathname === '/' && !!document.getElementById('nav')`),
+      await js(`document.getElementById('msg')?.textContent || ''`));
+    check('a sign-out button appears once a password is set',
+      await js(`[...document.querySelectorAll('.sidebar-foot button')].some(b => b.textContent === 'Sign out')`));
+  }
+
+  await goto('#/clients');
+
+  /* 1. New client via the UI */
+  const before = (await apiGet('/clients')).length;
+  await click('New client');
+  await sleep(300);
+  await setField('First name', 'Rowan');
+  await setField('Last name', 'Delacroix');
+  await setField('Phone', '512-555-0101');
+  await setField('Skin type', 'Sensitive');
+  await click('Add client', 'document.getElementById("modal-root")');
+  await sleep(900);
+  const clients = await apiGet('/clients');
+  const rowan = clients.find((c) => c.last_name === 'Delacroix');
+  check('client form creates a client', !!rowan && clients.length === before + 1, rowan ? `id ${rowan.id}` : '');
+  check('client form closes on success', !(await modalOpen()));
+
+  /* 2. Validation surfaces inline instead of closing */
+  await click('New client');
+  await sleep(300);
+  await setField('Birthday', '1990-01-01');
+  await js(`document.querySelector('#modal-root form').dispatchEvent(new Event('submit', {cancelable:true, bubbles:true}))`);
+  await sleep(600);
+  check('empty name is rejected inline', (await modalError()) === 'First name is required', String(await modalError()));
+  await click('Close', 'document.getElementById("modal-root")');
+  await sleep(300);
+
+  /* 3. Service type, then a service that uses it */
+  await goto('#/setup');
+  await click('New service type');
+  await sleep(300);
+  await setField('Service name', 'Oxygen infusion');
+  await setField('Standard price', '155');
+  await setField('Minutes', '50');
+  await click('Add service', 'document.getElementById("modal-root")');
+  await sleep(900);
+  const types = await apiGet('/service-types');
+  const oxygen = types.find((t) => t.name === 'Oxygen infusion');
+  check('service type form works', !!oxygen && oxygen.default_price_cents === 15500,
+    oxygen ? `${oxygen.default_price_cents} cents` : '');
+
+  /* 4. Log a service with a gift card and product usage */
+  const gifts = await apiGet('/gift-certificates');
+  const openCard = gifts.find((g) => !g.voided_at && g.balance_cents >= 5000);
+  const products = await apiGet('/products');
+  await goto('#/services');
+  await click('Log a service');
+  await sleep(500);
+  await setField('Date', '2026-10-04');
+  await setField('Client', String(rowan.id));
+  await setField('Service', String(oxygen.id));
+  await sleep(700);
+  const autofilled = await js(`document.querySelector('#modal-root [name="price_cents"]').value`);
+  check('choosing a service autofills its price', autofilled === '155.00', `got "${autofilled}"`);
+  await setField('Gratuity', '30');
+  await setField('Gift card', String(openCard.id));
+  await setField('Amount applied', '50');
+  await click('+ Add product');
+  await sleep(200);
+  await js(`(() => {
+    const sel = document.querySelector('#modal-root select:not([name])');
+    sel.value = ${JSON.stringify(String(products[0].id))};
+    sel.dispatchEvent(new Event('change', {bubbles:true}));
+    const qty = sel.parentElement.querySelector('input[type=number]');
+    qty.value = '2';
+    return [sel.value, qty.value];
+  })()`);
+  await click('Log service', 'document.getElementById("modal-root")');
+  await sleep(1000);
+  check('service form closes on success', !(await modalOpen()), String(await modalError()));
+
+  const services = await apiGet('/services?from=2026-10-04&to=2026-10-04');
+  const logged = services.find((s) => s.client_id === rowan.id);
+  check('service recorded with price and gratuity', logged?.price_cents === 15500 && logged?.gratuity_cents === 3000,
+    logged ? `${logged.price_cents}/${logged.gratuity_cents}` : 'not found');
+  check('gift card value applied to the service', logged?.gift_applied_cents === 5000, String(logged?.gift_applied_cents));
+  check('product usage costed onto the service', logged?.product_cost_cents === products[0].unit_cost_cents * 2,
+    String(logged?.product_cost_cents));
+
+  const cardAfter = (await apiGet('/gift-certificates')).find((g) => g.id === openCard.id);
+  check('gift card balance reduced', cardAfter.balance_cents === openCard.balance_cents - 5000,
+    `${openCard.balance_cents} -> ${cardAfter.balance_cents}`);
+  const stockAfter = (await apiGet('/products')).find((p) => p.id === products[0].id);
+  check('stock reduced by the product used', Math.abs(stockAfter.qty_on_hand - (products[0].qty_on_hand - 2)) < 1e-6,
+    `${products[0].qty_on_hand} -> ${stockAfter.qty_on_hand}`);
+
+  /* 5. Over-applying a gift card is blocked with a readable message */
+  await click('Log a service');
+  await sleep(500);
+  await setField('Date', '2026-10-04');
+  await setField('Client', String(rowan.id));
+  await setField('Price charged', '40');
+  await setField('Gift card', String(openCard.id));
+  await setField('Amount applied', '90');
+  await click('Log service', 'document.getElementById("modal-root")');
+  await sleep(800);
+  // Either guard may fire first depending on the remaining balance; both are correct.
+  const overErr = await modalError();
+  check('over-applying a gift card is rejected and the form stays open',
+    !!overErr && (await modalOpen()) &&
+      (overErr === 'Gift amount cannot exceed the service price' || /has only \$/.test(overErr)),
+    String(overErr));
+  await click('Close', 'document.getElementById("modal-root")');
+  await sleep(300);
+
+  /* 6. Expense */
+  await goto('#/expenses');
+  await click('Record an expense');
+  await sleep(400);
+  await setField('Date', '2026-10-04');
+  await setField('Amount', '64.25');
+  await setField('Category', 'Supplies');
+  await setField('Paid to', 'ClinicSupply Co');
+  await click('Record expense', 'document.getElementById("modal-root")');
+  await sleep(900);
+  const expense = (await apiGet('/expenses?from=2026-10-04&to=2026-10-04')).find((e) => e.vendor === 'ClinicSupply Co');
+  check('expense form works', expense?.amount_cents === 6425, String(expense?.amount_cents));
+
+  /* 7. Receive stock */
+  await goto('#/inventory');
+  await click('Receive');
+  await sleep(400);
+  await setField('Date', '2026-10-04');
+  await click('Receive stock', 'document.getElementById("modal-root")');
+  await sleep(900);
+  check('stock receipt form works', !(await modalOpen()), String(await modalError()));
+
+  /* 8. Issue a gift card with a generated code */
+  await goto('#/gift-certificates');
+  await click('Issue a gift card');
+  await sleep(400);
+  await setField('Issue date', '2026-10-04');
+  await setField('Face value', '175');
+  await setField('Amount paid', '175');
+  await setField('Recipient name', 'Rowan Delacroix');
+  await click('Issue card', 'document.getElementById("modal-root")');
+  await sleep(900);
+  const issued = (await apiGet('/gift-certificates')).find((g) => g.issue_date === '2026-10-04' && g.face_value_cents === 17500);
+  check('gift card issued with a generated code', !!issued && /^GC\d{4}-[A-Z0-9]{5}$/.test(issued.code), issued?.code);
+
+  /* 9. Accounting page still renders with the new rows */
+  await goto('#/accounting');
+  await sleep(1500);
+  const chartBars = await js(`document.querySelectorAll('.chart svg path').length`);
+  const hero = await js(`document.querySelector('.tile.hero .value')?.textContent`);
+  check('accounting chart drew its columns', chartBars > 0, `${chartBars} marks, hero ${hero}`);
+  const clipped = await js(`(() => {
+    const v = document.querySelector('.tile.hero .value');
+    return v.scrollWidth > v.clientWidth + 1;
+  })()`);
+  check('hero figure is not clipped', clipped === false);
+
+  /* 10. Pre-paid credit and the package rate, end to end through the UI */
+  await goto('#/setup');
+  await click('Edit');                       // the first service type in the menu
+  await sleep(400);
+  await setField('Standard price', '200');
+  await setField('Package price', '150');
+  await click('Save changes', 'document.getElementById("modal-root")');
+  await sleep(900);
+  const packaged = (await apiGet('/service-types')).find((t) => t.package_price_cents === 15000);
+  check('a package price can be set on a service', !!packaged, packaged?.name);
+
+  await click('Edit');
+  await sleep(400);
+  await setField('Package price', '900');     // higher than the standard price
+  await click('Save changes', 'document.getElementById("modal-root")');
+  await sleep(700);
+  check('a package price above the standard price is refused',
+    /higher than the standard price/.test(String(await modalError())), String(await modalError()));
+  await click('Close', 'document.getElementById("modal-root")');
+  await sleep(300);
+
+  // Load funds onto the new client's account.
+  await goto(`#/clients/${rowan.id}`);
+  await click('Load funds');
+  await sleep(400);
+  await setField('Date', '2026-10-09');
+  await setField('Amount to load', '500');
+  await click('Load funds', 'document.getElementById("modal-root")');
+  await sleep(900);
+  let balance = (await apiGet(`/clients/${rowan.id}`)).account_balance_cents;
+  check('loading funds credits the account', balance === 50000, `${balance} cents`);
+
+  // The package rate should now be offered, priced, and drawn from the balance.
+  await goto('#/services');
+  await click('Log a service');
+  await sleep(500);
+  await setField('Date', '2026-10-05');
+  await setField('Client', String(rowan.id));
+  await setField('Service', String(packaged.id));
+  await sleep(700);                           // the form re-quotes from the server
+  const offered = await js(`(() => {
+    const sel = document.querySelector('#modal-root select[name="rate"]');
+    return { disabled: sel.options[1].disabled, note: sel.closest('.modal-grid').textContent };
+  })()`);
+  check('the package rate is offered once the client has credit', offered.disabled === false);
+
+  await setField('Rate', 'package');
+  await sleep(400);
+  const pkgPrice = await js(`document.querySelector('#modal-root [name="price_cents"]').value`);
+  check('choosing the package rate fills in the package price', pkgPrice === '150.00', `got "${pkgPrice}"`);
+  await click('Log service', 'document.getElementById("modal-root")');
+  await sleep(1000);
+  check('a package-rate service saves', !(await modalOpen()), String(await modalError()));
+
+  const pkgService = (await apiGet('/services?from=2026-10-05&to=2026-10-05'))
+    .find((s) => s.client_id === rowan.id);
+  check('the visit is recorded at the package rate',
+    pkgService?.rate === 'package' && pkgService?.price_cents === 15000,
+    `${pkgService?.rate} / ${pkgService?.price_cents}`);
+  check('the visit draws the package price from the account',
+    pkgService?.account_applied_cents === 15000, String(pkgService?.account_applied_cents));
+
+  balance = (await apiGet(`/clients/${rowan.id}`)).account_balance_cents;
+  check('the balance falls by the package price', balance === 35000, `${balance} cents`);
+
+  // Spending more than the balance must be refused.
+  await click('Log a service');
+  await sleep(500);
+  await setField('Date', '2026-10-05');
+  await setField('Client', String(rowan.id));
+  await sleep(600);
+  await setField('Price charged', '9000');
+  await setField('Paid from pre-paid credit', '9000');
+  await click('Log service', 'document.getElementById("modal-root")');
+  await sleep(800);
+  check('overdrawing the account is refused',
+    /only holds/.test(String(await modalError())), String(await modalError()));
+  await click('Close', 'document.getElementById("modal-root")');
+  await sleep(300);
+
+  // Deleting the visit returns the credit.
+  await js(`fetch('/api/services/${pkgService.id}', { method: 'DELETE' }).then(r => r.status)`);
+  await sleep(500);
+  balance = (await apiGet(`/clients/${rowan.id}`)).account_balance_cents;
+  check('deleting the visit returns the credit', balance === 50000, `${balance} cents`);
+
+  // The liability must show up in the books, and must not be counted as revenue.
+  const books = await apiGet('/reports/summary?from=2026-10-09&to=2026-10-09');
+  check('loaded funds are cash but not revenue',
+    books.cash.from_account_loads_cents === 50000 && books.earned.total_revenue_cents === 0,
+    `cash ${books.cash.from_account_loads_cents}, revenue ${books.earned.total_revenue_cents}`);
+  check('loaded funds show as an outstanding liability',
+    books.client_accounts.outstanding_liability_cents >= 50000,
+    String(books.client_accounts.outstanding_liability_cents));
+
+  /* 11. Signing out really ends the session */
+  if (isProtected) {
+    await click('Sign out');
+    await sleep(1200);
+    check('sign out returns to the login page', await js(`location.pathname === '/login'`));
+    const status = await js(`fetch('/api/clients').then(r => r.status)`);
+    check('the API refuses a signed-out session', status === 401, `got ${status}`);
+
+    // A device that has never signed in must be offered sign-in, never the
+    // create-a-password screen, on an instance that already has a password.
+    const heading = await js(`document.getElementById('heading').textContent`);
+    check('a signed-out device is offered sign-in, not password creation',
+      heading.trim() === 'Sign in' && (await js(`window.__AUTH_SETUP__`)) === false,
+      `heading "${heading.trim()}", flag ${await js(`window.__AUTH_SETUP__`)}`);
+    /* Check what the viewer sees, not the attribute. `hidden` is only a hint to
+       the browser's own stylesheet, which any author `display` rule overrides —
+       asserting the property passed happily while the field was on screen. */
+    const confirmVisible = await js(`(() => {
+      const f = document.getElementById('confirm-field');
+      return !!(f && f.offsetParent !== null && getComputedStyle(f).display !== 'none');
+    })()`);
+    check('the confirm-password field is not visible on the sign-in screen',
+      confirmVisible === false);
+    const passwordFields = await js(
+      `document.querySelectorAll('#form input[type="password"]:not([hidden])').length`);
+    check('the sign-in screen shows exactly one password box',
+      // Both inputs exist in the markup; only one may be laid out.
+      await js(`[...document.querySelectorAll('#form input[type="password"]')]
+                 .filter(i => i.offsetParent !== null).length`) === 1,
+      `${passwordFields} in markup`);
+
+    // Same check with every cookie and cache cleared, which is what a genuinely
+    // new device looks like to the server.
+    await send('Network.enable');
+    await send('Network.clearBrowserCookies');
+    await send('Network.clearBrowserCache');
+    await send('Page.navigate', { url: `${BASE}/` });
+    await sleep(2000);
+    const freshHeading = await js(`document.getElementById('heading')?.textContent || ''`);
+    check('a brand-new device (no cookies, empty cache) is offered sign-in',
+      freshHeading.trim() === 'Sign in' && (await js(`window.__AUTH_SETUP__`)) === false,
+      `heading "${freshHeading.trim()}"`);
+  }
+} catch (err) {
+  console.error('ABORTED:', err.message);
+} finally {
+  const failed = results.filter((r) => !r.ok);
+  console.log(`\n${results.length - failed.length}/${results.length} checks passed`);
+  ws?.close();
+  chrome.kill();
+  process.exit(failed.length ? 1 : 0);
+}
