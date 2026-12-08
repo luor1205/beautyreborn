@@ -20,6 +20,7 @@ const CHROME_CANDIDATES = [
   '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
   '/Applications/Chromium.app/Contents/MacOS/Chromium',
   '/usr/bin/google-chrome',
+  '/usr/bin/google-chrome-stable',
   '/usr/bin/chromium',
 ].filter(Boolean);
 
@@ -319,6 +320,10 @@ try {
   await click('Close', 'document.getElementById("modal-root")');
   await sleep(300);
 
+  // Demo data may already have visits on this date, so the books are checked
+  // for what loading the funds changed, not for absolute totals.
+  const booksBefore = await apiGet('/reports/summary?from=2026-10-09&to=2026-10-09');
+
   // Load funds onto the new client's account.
   await goto(`#/clients/${rowan.id}`);
   await click('Load funds');
@@ -386,9 +391,11 @@ try {
 
   // The liability must show up in the books, and must not be counted as revenue.
   const books = await apiGet('/reports/summary?from=2026-10-09&to=2026-10-09');
+  const loadedCash = books.cash.from_account_loads_cents - booksBefore.cash.from_account_loads_cents;
+  const addedRevenue = books.earned.total_revenue_cents - booksBefore.earned.total_revenue_cents;
   check('loaded funds are cash but not revenue',
-    books.cash.from_account_loads_cents === 50000 && books.earned.total_revenue_cents === 0,
-    `cash ${books.cash.from_account_loads_cents}, revenue ${books.earned.total_revenue_cents}`);
+    loadedCash === 50000 && addedRevenue === 0,
+    `cash +${loadedCash}, revenue +${addedRevenue}`);
   check('loaded funds show as an outstanding liability',
     books.client_accounts.outstanding_liability_cents >= 50000,
     String(books.client_accounts.outstanding_liability_cents));
