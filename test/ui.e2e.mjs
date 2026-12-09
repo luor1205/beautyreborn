@@ -501,6 +501,8 @@ try {
   const product = (await apiGet('/products')).find((p) => p.active && p.retail_price_cents > 0);
   const retailDay = '/reports/summary?from=2026-10-14&to=2026-10-14';
   const beforeSale = await apiGet(retailDay);
+  const methodsDay = '/reports/by-payment-method?from=2026-10-14&to=2026-10-14';
+  const beforeMethods = await apiGet(methodsDay);
 
   await goto('#/inventory');
   await clickInRow(product.name, 'Sell');
@@ -508,6 +510,7 @@ try {
   await setField('Date', '2026-10-14');
   await setField('Quantity sold', '1');
   await setField('Price per unit', '40');
+  await setField('Payment method', 'cash');
   await setField('Paid with gift card', String(cardG.id));
   await setField('Amount from gift card', '25');
   await click('Sell to a client', 'document.getElementById("modal-root")');
@@ -525,6 +528,15 @@ try {
   check('retail cash counts only what the client paid that day',
     ds((s) => s.cash.from_retail_cents) === 1500 && ds((s) => s.cash.from_services_cents) === 0,
     `retail cash +${ds((s) => s.cash.from_retail_cents)}, services cash +${ds((s) => s.cash.from_services_cents)}`);
+
+  const afterMethods = await apiGet(methodsDay);
+  const cashRetail = (m) => m.methods.find((r) => r.payment_method === 'cash')?.retail_cents || 0;
+  check('payment report files only the cash part under cash',
+    cashRetail(afterMethods) - cashRetail(beforeMethods) === 1500,
+    `cash retail +${cashRetail(afterMethods) - cashRetail(beforeMethods)}`);
+  check('payment report shows the gift card part separately',
+    afterMethods.gift_card_used_cents - beforeMethods.gift_card_used_cents === 2500,
+    `gift card used +${afterMethods.gift_card_used_cents - beforeMethods.gift_card_used_cents}`);
 
   await goto('#/gift-certificates');
   await clickInRow(cardG.code, 'Redeem');
@@ -546,7 +558,14 @@ try {
   g = await apiGet(`/gift-certificates/${cardG.id}`);
   check('deleting the sale puts the value back on the card', g.balance_cents === 5000, `balance ${g.balance_cents}`);
 
-  /* 13. Signing out really ends the session */
+  /* 13. The payment report adds up to the cash statement */
+  const allBooks = await apiGet('/reports/summary');
+  const allMethods = await apiGet('/reports/by-payment-method');
+  const methodsNet = allMethods.methods.reduce((t, r) => t + r.net_cents, 0);
+  const cashNet = allBooks.cash.cash_in_cents - allBooks.cash.account_refunds_cents - allBooks.cash.gift_refunds_cents;
+  check('payment methods add up to cash in less refunds', methodsNet === cashNet, `${methodsNet} vs ${cashNet}`);
+
+  /* 14. Signing out really ends the session */
   if (isProtected) {
     await click('Sign out');
     await sleep(1200);

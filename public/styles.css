@@ -144,6 +144,7 @@ hr { border: 0; border-top: 1px solid var(--border); margin: 18px 0; }
 .grid { display: grid; gap: 16px; align-items: start; }
 .grid.cols-2 { grid-template-columns: repeat(auto-fit, minmax(430px, 1fr)); }
 .grid.cols-3 { grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); }
+.grid > .card.full { grid-column: 1 / -1; }
 
 /* ------------------------------------------------------------ stat tiles */
 .tiles { display: grid; gap: 12px; grid-template-columns: repeat(auto-fit, minmax(176px, 1fr)); }

@@ -63,9 +63,10 @@ const run = db.transaction(() => {
 
   const addTx = (date, productId, type, qty, cost, price = 0, clientId = null, serviceId = null) =>
     db.prepare(
-      `INSERT INTO inventory_tx (tx_date, product_id, tx_type, qty, unit_cost_cents, unit_price_cents, client_id, service_log_id)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
-    ).run(date, productId, type, qty, cost, price, clientId, serviceId);
+      `INSERT INTO inventory_tx (tx_date, product_id, tx_type, qty, unit_cost_cents, unit_price_cents, client_id, service_log_id, payment_method)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
+    ).run(date, productId, type, qty, cost, price, clientId, serviceId,
+      type === 'sale' ? (Math.random() < 0.75 ? 'card' : 'cash') : '');
 
   // Opening stock, then a restock every month, sized so the back bar never runs dry.
   for (const id of products) {

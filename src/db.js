@@ -111,6 +111,9 @@ CREATE TABLE IF NOT EXISTS inventory_tx (
   unit_price_cents INTEGER NOT NULL DEFAULT 0,
   client_id        INTEGER REFERENCES clients(id),
   service_log_id   INTEGER REFERENCES service_logs(id) ON DELETE SET NULL,
+  -- How the client paid, on a sale only. Empty on other movements, and on sales
+  -- recorded before this was asked.
+  payment_method   TEXT NOT NULL DEFAULT '',
   note             TEXT NOT NULL DEFAULT '',
   created_at       TEXT NOT NULL DEFAULT (datetime('now'))
 );
@@ -230,6 +233,7 @@ function addColumn(table, column, definition) {
 addColumn('service_types', 'package_price_cents', 'INTEGER NOT NULL DEFAULT 0');
 addColumn('service_logs', 'rate', `TEXT NOT NULL DEFAULT 'standard'`);
 addColumn('gift_redemptions', 'inventory_tx_id', 'INTEGER REFERENCES inventory_tx(id)');
+addColumn('inventory_tx', 'payment_method', `TEXT NOT NULL DEFAULT ''`);
 addColumn('gift_certificates', 'void_outcome', 'TEXT');
 addColumn('gift_certificates', 'void_refund_cents', 'INTEGER NOT NULL DEFAULT 0');
 addColumn('gift_certificates', 'void_refund_method', `TEXT NOT NULL DEFAULT ''`);

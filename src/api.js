@@ -608,13 +608,18 @@ api.post('/inventory-tx', h((req, res) => {
 
   const txDate = date(b.tx_date, { required: true, field: 'tx_date' });
   const unitPrice = int(b.unit_price_cents, type === 'sale' ? product.retail_price_cents : 0);
+  // Gift card value is recorded separately below, so it is not a method here.
+  const method = type === 'sale' ? str(b.payment_method, 'card').toLowerCase() : '';
+  if (type === 'sale' && (!PAYMENT_METHODS.has(method) || method === 'gift_certificate')) {
+    throw bad(`Unknown payment method "${method}"`);
+  }
 
   const id = db.transaction(() => {
     const info = db
       .prepare(
         `INSERT INTO inventory_tx
-           (tx_date, product_id, tx_type, qty, unit_cost_cents, unit_price_cents, client_id, note)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
+           (tx_date, product_id, tx_type, qty, unit_cost_cents, unit_price_cents, client_id, payment_method, note)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
       )
       .run(
         txDate,
@@ -624,6 +629,7 @@ api.post('/inventory-tx', h((req, res) => {
         int(b.unit_cost_cents, product.unit_cost_cents),
         unitPrice,
         nullableId(b.client_id),
+        method,
         str(b.note)
       );
 
@@ -1051,16 +1057,74 @@ api.get('/reports/by-rate', h((req) => {
     .all(from, to);
 }));
 
+/**
+ * Money received and paid back, by how it moved, so each method can be checked
+ * against its own statement: card processor, cash drawer, Venmo and so on.
+ *
+ * A visit or sale counts only the part the client paid that day under its
+ * method. Value drawn from a gift card or pre-paid credit was paid for earlier,
+ * when the card was sold or the funds loaded, so it is reported separately
+ * rather than as money received. Summed, `net_cents` equals cash in less
+ * refunds on the cash-basis statement.
+ */
 api.get('/reports/by-payment-method', h((req) => {
   const { from, to } = range(req.query);
-  return db
-    .prepare(
-      `SELECT payment_method, COUNT(*) AS visits,
-              SUM(price_cents + gratuity_cents) AS total_cents
-       FROM service_logs WHERE service_date BETWEEN ? AND ?
-       GROUP BY payment_method ORDER BY total_cents DESC`
-    )
-    .all(from, to);
+  const COLUMNS = ['services_cents', 'retail_cents', 'gift_sales_cents', 'account_loads_cents', 'refunds_cents'];
+  const methods = new Map();
+  const add = (column, rows) => {
+    for (const { m, v } of rows) {
+      if (!v) continue;
+      const key = m || 'not_recorded';
+      if (!methods.has(key)) methods.set(key, Object.fromEntries(COLUMNS.map((c) => [c, 0])));
+      methods.get(key)[column] += Math.round(v);
+    }
+  };
+
+  add('services_cents', db.prepare(
+    `SELECT s.payment_method m,
+            SUM(s.price_cents + s.gratuity_cents
+                - COALESCE((SELECT SUM(r.amount_cents) FROM gift_redemptions r WHERE r.service_log_id = s.id), 0)
+                + COALESCE((SELECT SUM(a.amount_cents) FROM account_tx a
+                            WHERE a.service_log_id = s.id AND a.tx_type = 'redeem'), 0)) v
+     FROM service_logs s WHERE s.service_date BETWEEN ? AND ?
+     GROUP BY m`).all(from, to));
+  add('retail_cents', db.prepare(
+    `SELECT t.payment_method m,
+            SUM(-t.qty * t.unit_price_cents
+                - COALESCE((SELECT SUM(r.amount_cents) FROM gift_redemptions r WHERE r.inventory_tx_id = t.id), 0)) v
+     FROM inventory_tx t WHERE t.tx_type = 'sale' AND t.tx_date BETWEEN ? AND ?
+     GROUP BY m`).all(from, to));
+  add('gift_sales_cents', db.prepare(
+    `SELECT payment_method m, SUM(amount_paid_cents) v FROM gift_certificates
+     WHERE issue_date BETWEEN ? AND ? GROUP BY m`).all(from, to));
+  add('account_loads_cents', db.prepare(
+    `SELECT payment_method m, SUM(amount_cents) v FROM account_tx
+     WHERE tx_type = 'deposit' AND tx_date BETWEEN ? AND ? GROUP BY m`).all(from, to));
+  // Refunds are stored as negative account movements; gift card refunds as positive amounts.
+  add('refunds_cents', db.prepare(
+    `SELECT payment_method m, SUM(-amount_cents) v FROM account_tx
+     WHERE tx_type = 'refund' AND tx_date BETWEEN ? AND ? GROUP BY m`).all(from, to));
+  add('refunds_cents', db.prepare(
+    `SELECT void_refund_method m, SUM(void_refund_cents) v FROM gift_certificates
+     WHERE void_refund_cents > 0 AND voided_at BETWEEN ? AND ? GROUP BY m`).all(from, to));
+
+  const rows = [...methods].map(([payment_method, c]) => ({
+    payment_method,
+    ...c,
+    received_cents: c.services_cents + c.retail_cents + c.gift_sales_cents + c.account_loads_cents,
+    net_cents: c.services_cents + c.retail_cents + c.gift_sales_cents + c.account_loads_cents - c.refunds_cents,
+  })).sort((a, b) => b.net_cents - a.net_cents);
+
+  return {
+    methods: rows,
+    // Paid for earlier, so not money received in this period.
+    gift_card_used_cents: scalar(
+      `SELECT COALESCE(SUM(amount_cents), 0) v FROM gift_redemptions
+       WHERE (service_log_id IS NOT NULL OR inventory_tx_id IS NOT NULL) AND redeem_date BETWEEN ? AND ?`, from, to),
+    prepaid_used_cents: -scalar(
+      `SELECT COALESCE(SUM(amount_cents), 0) v FROM account_tx
+       WHERE tx_type = 'redeem' AND tx_date BETWEEN ? AND ?`, from, to),
+  };
 }));
 
 api.get('/reports/expenses-by-category', h((req) => {

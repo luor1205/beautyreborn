@@ -1,6 +1,6 @@
 import {
   api, el, card, pageHead, tile, money, prettyDate, dataTable, openForm, confirmDialog, toast,
-  reload, titleCase, todayISO, rangeControl, query, sum, button, pill, clientName,
+  reload, titleCase, todayISO, rangeControl, query, sum, button, pill, clientName, paymentOptions,
 } from '../core.js';
 
 const PRODUCT_FIELDS = (values = {}) => [
@@ -68,6 +68,11 @@ async function movementForm(product, type) {
       type === 'sale' ? {
         name: 'client_id', label: 'Client', type: 'select', span: 1,
         options: [{ value: '', label: '— walk-in —' }, ...clients.map((c) => ({ value: c.id, label: clientName(c) }))],
+      } : null,
+      type === 'sale' ? {
+        name: 'payment_method', label: 'Payment method', type: 'select', span: 1, default: 'card',
+        options: paymentOptions.filter((o) => o.value !== 'gift_certificate'),
+        hint: openCards.length ? 'For what the client pays today' : null,
       } : null,
       type === 'sale' && openCards.length ? {
         name: 'gift_certificate_id', label: 'Paid with gift card', type: 'select', span: 1,

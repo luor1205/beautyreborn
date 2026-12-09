@@ -4,6 +4,12 @@ import {
 } from '../core.js';
 import { monthlyTrendChart } from '../chart.js';
 
+/** Let a card span every column of its grid, for tables too wide for half. */
+const fullWidth = (node) => {
+  node.classList.add('full');
+  return node;
+};
+
 /** A labelled money line in one of the statements. */
 const line = (label, cents, { sub = false, total = false, negate = false } = {}) =>
   el('tr', { class: [sub ? 'sub' : '', total ? 'total' : ''].join(' ').trim() || null },
@@ -99,15 +105,29 @@ export async function render() {
         rows: byType,
         empty: 'No services in this period.',
       })),
-      card('How clients paid', dataTable({
-        columns: [
-          { key: 'payment_method', label: 'Method', render: (r) => titleCase(r.payment_method) },
-          { key: 'visits', label: 'Visits', align: 'num', foot: (rs) => sum(rs, (r) => r.visits) },
-          { key: 'total_cents', label: 'Total', align: 'num', render: (r) => money(r.total_cents), foot: (rs) => money(sum(rs, (r) => r.total_cents)) },
-        ],
-        rows: byMethod,
-        empty: 'No services in this period.',
-      })),
+      fullWidth(card('How clients paid',
+        el('p', { class: 'hint' }, 'Money received by method, to check against each statement. Gift card and pre-paid value was paid for when it was sold or loaded, so it is shown below rather than counted again.'),
+        dataTable({
+          columns: [
+            { key: 'payment_method', label: 'Method', render: (r) => titleCase(r.payment_method) },
+            ...[
+              ['services_cents', 'Visits'],
+              ['retail_cents', 'Retail'],
+              ['gift_sales_cents', 'Gift cards sold'],
+              ['account_loads_cents', 'Pre-paid loaded'],
+            ].map(([key, label]) => ({
+              key, label, align: 'num',
+              render: (r) => (r[key] ? money(r[key]) : '—'),
+              foot: (rs) => money(sum(rs, (r) => r[key])),
+            })),
+            { key: 'refunds_cents', label: 'Refunded', align: 'num', render: (r) => (r.refunds_cents ? money(-r.refunds_cents) : '—'), foot: (rs) => money(-sum(rs, (r) => r.refunds_cents)) },
+            { key: 'net_cents', label: 'Net', align: 'num', render: (r) => el('strong', {}, money(r.net_cents)), foot: (rs) => money(sum(rs, (r) => r.net_cents)) },
+          ],
+          rows: byMethod.methods,
+          empty: 'No money received in this period.',
+        }),
+        el('p', { class: 'hint', style: 'margin-top:10px' },
+          `Also paid from gift cards: ${money(byMethod.gift_card_used_cents)} · from pre-paid credit: ${money(byMethod.prepaid_used_cents)}`))),
       card('Operating expenses by category', dataTable({
         columns: [
           { key: 'category', label: 'Category' },
