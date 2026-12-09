@@ -678,6 +678,40 @@ try {
   check('gift certificate is refused as a payment method', /Gift card field/.test(String(asMethod.error)), asMethod.error);
   await js(`fetch('/api/services/${custom.id}', { method: 'DELETE' })`);
 
+  /* 13b. No money amount may be negative; zero is still fine */
+  const negatives = [
+    ['/services', { service_date: '2026-10-15', client_id: rowan.id, price_cents: -8500, payment_method: 'card' }, 'Price charged'],
+    ['/services', { service_date: '2026-10-15', client_id: rowan.id, price_cents: 8500, gratuity_cents: -1000, payment_method: 'card' }, 'Gratuity'],
+    ['/expenses', { expense_date: '2026-10-15', category: 'Supplies', amount_cents: -2500 }, 'Amount'],
+    ['/gift-certificates', { issue_date: '2026-10-15', face_value_cents: 5000, amount_paid_cents: -5000, payment_method: 'card' }, 'Amount paid'],
+    ['/products', { name: `Negative ${tag}`, unit_cost_cents: -100, retail_price_cents: 500 }, 'Unit cost'],
+    ['/products', { name: `Negative ${tag}`, unit_cost_cents: 100, retail_price_cents: -500 }, 'Retail price'],
+    ['/inventory-tx', { tx_date: '2026-10-15', product_id: product.id, tx_type: 'sale', qty: 1, unit_price_cents: -4000, payment_method: 'card' }, 'Unit price'],
+  ];
+  for (const [path, body, label] of negatives) {
+    const res = await post(path, body);
+    check(`a negative ${label.toLowerCase()} is refused (${path})`, res.error === `${label} cannot be negative`, res.error || JSON.stringify(res));
+  }
+  const free = await post('/services', { service_date: '2026-10-15', client_id: rowan.id, price_cents: 0, payment_method: 'card' });
+  check('a complimentary $0 visit is still allowed', !!free.id, free.error);
+  if (free.id) await js(`fetch('/api/services/${free.id}', { method: 'DELETE' })`);
+  const minOk = await js(`(async () => {
+    location.hash = '#/expenses'; await new Promise(r => setTimeout(r, 600));
+    [...document.querySelectorAll('button')].find(b => b.textContent.trim() === 'Record an expense')?.click();
+    await new Promise(r => setTimeout(r, 300));
+    const min = document.querySelector('#modal-root [name="amount_cents"]')?.min;
+    [...document.querySelectorAll('#modal-root button')].find(b => b.textContent.trim() === 'Close')?.click();
+    return min;
+  })()`);
+  check('money boxes in forms stop at zero', minOk === '0', `min "${minOk}"`);
+
+  /* 13c. Product used on a visit can only be changed through the visit */
+  const usedOnVisit = (await apiGet('/inventory-tx')).find((t) => t.service_log_id);
+  const delUsed = await js(`fetch('/api/inventory-tx/${usedOnVisit.id}', { method: 'DELETE' }).then(r => r.json())`);
+  const stillThere = (await apiGet('/inventory-tx')).some((t) => t.id === usedOnVisit.id);
+  check('a stock movement from a visit cannot be deleted on its own',
+    /Edit or delete the visit/.test(String(delUsed.error)) && stillThere, delUsed.error || JSON.stringify(delUsed));
+
   /* 14. The payment report adds up to the cash statement */
   const allBooks = await apiGet('/reports/summary');
   const allMethods = await apiGet('/reports/by-payment-method');

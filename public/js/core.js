@@ -292,7 +292,8 @@ function buildField(f, values) {
       placeholder: f.placeholder,
       readonly: f.readonly,
       step: f.type === 'money' ? '0.01' : f.step,
-      min: f.min,
+      // Money is never negative; a typed minus sign is caught before it is sent.
+      min: f.min ?? (f.type === 'money' ? '0' : undefined),
       inputmode: type === 'number' ? 'decimal' : undefined,
     });
     input.value = f.type === 'money' ? (raw === undefined || raw === null ? '' : fromCents(raw)) : (raw ?? f.default ?? '');

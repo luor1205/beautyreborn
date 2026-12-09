@@ -22,6 +22,17 @@ const int = (v, fallback = 0) => {
   return n;
 };
 
+/**
+ * A money amount that may be zero but never negative. Refunds and corrections
+ * have their own paths (deleting, Refund, Adjust, voiding), so a minus sign
+ * here is a typo that would quietly turn revenue or an expense around.
+ */
+const cents = (v, label, fallback = 0) => {
+  const n = int(v, fallback);
+  if (n < 0) throw bad(`${label} cannot be negative`);
+  return n;
+};
+
 const num = (v, fallback = 0) => {
   if (v === '' || v === undefined || v === null) return fallback;
   const n = Number(v);
@@ -376,8 +387,8 @@ function parseService(b) {
     service_date: date(b.service_date, { required: true, field: 'service_date' }),
     client_id: requiredId(b.client_id, 'client_id'),
     service_type_id: nullableId(b.service_type_id),
-    price_cents: int(b.price_cents),
-    gratuity_cents: int(b.gratuity_cents),
+    price_cents: cents(b.price_cents, 'Price charged'),
+    gratuity_cents: cents(b.gratuity_cents, 'Gratuity'),
     payment_method: method,
     rate,
     notes: str(b.notes),
@@ -551,8 +562,8 @@ crud('/products', {
       category: str(b.category),
       unit: str(b.unit, 'each'),
       reorder_level: num(b.reorder_level),
-      unit_cost_cents: int(b.unit_cost_cents),
-      retail_price_cents: int(b.retail_price_cents),
+      unit_cost_cents: cents(b.unit_cost_cents, 'Unit cost'),
+      retail_price_cents: cents(b.retail_price_cents, 'Retail price'),
       supplier: str(b.supplier),
       notes: str(b.notes),
       active: bool(b.active),
@@ -611,7 +622,7 @@ api.post('/inventory-tx', h((req, res) => {
   const qty = type === 'adjust' ? magnitude : OUTBOUND.has(type) ? -Math.abs(magnitude) : Math.abs(magnitude);
 
   const txDate = date(b.tx_date, { required: true, field: 'tx_date' });
-  const unitPrice = int(b.unit_price_cents, type === 'sale' ? product.retail_price_cents : 0);
+  const unitPrice = cents(b.unit_price_cents, 'Unit price', type === 'sale' ? product.retail_price_cents : 0);
   // Gift card value is recorded separately below, so it is not a method here.
   const method = type === 'sale' ? str(b.payment_method, 'card').toLowerCase() : '';
   if (type === 'sale' && (!PAYMENT_METHODS.has(method) || method === 'gift_certificate')) {
@@ -630,7 +641,7 @@ api.post('/inventory-tx', h((req, res) => {
         productId,
         type,
         qty,
-        int(b.unit_cost_cents, product.unit_cost_cents),
+        cents(b.unit_cost_cents, 'Unit cost', product.unit_cost_cents),
         unitPrice,
         nullableId(b.client_id),
         method,
@@ -663,6 +674,12 @@ api.post('/inventory-tx', h((req, res) => {
 api.delete('/inventory-tx/:id', h((req) => {
   const id = int(req.params.id);
   return db.transaction(() => {
+    // Product used on a visit belongs to that visit: deleting it here would put
+    // the stock back and drop the visit's product cost while the visit stays.
+    const tx = db.prepare(`SELECT service_log_id FROM inventory_tx WHERE id = ?`).get(id);
+    if (tx?.service_log_id) {
+      throw bad('This product was used in a logged service. Edit or delete the visit to change it.');
+    }
     // Gift card value that paid for this sale goes back on the card.
     db.prepare(`DELETE FROM gift_redemptions WHERE inventory_tx_id = ?`).run(id);
     const info = db.prepare(`DELETE FROM inventory_tx WHERE id = ?`).run(id);
@@ -695,7 +712,7 @@ crud('/gift-certificates', {
       issue_date: date(b.issue_date, { required: true, field: 'issue_date' }),
       expires_on: date(b.expires_on, { field: 'expires_on' }),
       face_value_cents: face,
-      amount_paid_cents: int(b.amount_paid_cents, face),
+      amount_paid_cents: cents(b.amount_paid_cents, 'Amount paid', face),
       payment_method: str(b.payment_method, 'card').toLowerCase(),
       purchaser_name: str(b.purchaser_name),
       purchaser_client_id: nullableId(b.purchaser_client_id),
@@ -836,7 +853,7 @@ crud('/expenses', {
     expense_date: date(b.expense_date, { required: true, field: 'expense_date' }),
     category: str(b.category, 'Other'),
     vendor: str(b.vendor),
-    amount_cents: int(b.amount_cents),
+    amount_cents: cents(b.amount_cents, 'Amount'),
     note: str(b.note),
   }),
 });
