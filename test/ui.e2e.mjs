@@ -400,7 +400,85 @@ try {
     books.client_accounts.outstanding_liability_cents >= 50000,
     String(books.client_accounts.outstanding_liability_cents));
 
-  /* 11. Signing out really ends the session */
+  /* 11. Voiding a gift card with value left asks whether it was refunded or lapsed */
+  const post = (p, body) => js(`fetch('/api${p}', { method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: ${JSON.stringify(JSON.stringify(body))} }).then(r => r.json())`);
+  const tag = Date.now().toString(36).toUpperCase();
+  const cardA = await post('/gift-certificates', { code: `GC-VOIDA-${tag}`, issue_date: '2026-10-10', face_value_cents: 10000, payment_method: 'card' });
+  const cardB = await post('/gift-certificates', { code: `GC-VOIDB-${tag}`, issue_date: '2026-10-10', face_value_cents: 8000, payment_method: 'cash' });
+  await post(`/gift-certificates/${cardA.id}/redeem`, { redeem_date: '2026-10-11', amount_cents: 4000 });
+
+  const voidDay = '/reports/summary?from=2026-10-12&to=2026-10-12';
+  const saleDay = '/reports/summary?from=2026-10-10&to=2026-10-10';
+  const beforeVoid = await apiGet(voidDay);
+  const saleBefore = await apiGet(saleDay);
+
+  /** Click a button in the gift card table row for this code. */
+  const clickInRow = (code, text) => js(`(() => {
+    const row = [...document.querySelectorAll('table.data tbody tr')].find(r => r.textContent.includes(${JSON.stringify(code)}));
+    const btn = row && [...row.querySelectorAll('button')].find(b => b.textContent.trim() === ${JSON.stringify(text)});
+    if (!btn) throw new Error('no ' + ${JSON.stringify(JSON.stringify(text))} + ' button for ' + ${JSON.stringify(code)});
+    btn.click(); return true;
+  })()`);
+
+  await goto('#/gift-certificates');
+  await clickInRow(cardA.code, 'Void');
+  await sleep(400);
+  await js(`document.querySelector('#modal-root form').dispatchEvent(new Event('submit', {cancelable:true, bubbles:true}))`);
+  await sleep(500);
+  check('voiding a card with a balance asks refunded or lapsed',
+    /refunded or lapsed/.test(String(await modalError())), String(await modalError()));
+
+  await setField('Date', '2026-10-12');
+  await setField('What happened', 'refund');
+  await setField('Amount refunded', '50');
+  await setField('Refunded by', 'cash');
+  await click('Void card', 'document.getElementById("modal-root")');
+  await sleep(900);
+  let a = await apiGet(`/gift-certificates/${cardA.id}`);
+  check('a refunded void records the outcome and amount',
+    a.voided_at === '2026-10-12' && a.void_outcome === 'refund' && a.void_refund_cents === 5000 && a.void_refund_method === 'cash',
+    `${a.voided_at} ${a.void_outcome} ${a.void_refund_cents} ${a.void_refund_method}`);
+
+  await clickInRow(cardB.code, 'Void');
+  await sleep(400);
+  await setField('Date', '2026-10-12');
+  await setField('What happened', 'lapse');
+  await click('Void card', 'document.getElementById("modal-root")');
+  await sleep(900);
+  const bCard = await apiGet(`/gift-certificates/${cardB.id}`);
+  check('a lapsed void records no refund',
+    bCard.void_outcome === 'lapse' && bCard.void_refund_cents === 0, `${bCard.void_outcome} ${bCard.void_refund_cents}`);
+
+  const afterVoid = await apiGet(voidDay);
+  const d = (f) => f(afterVoid) - f(beforeVoid);
+  check('the refund is cash out on the void date',
+    d((s) => s.cash.gift_refunds_cents) === 5000 && d((s) => s.cash.cash_out_cents) === 5000,
+    `refunds +${d((s) => s.cash.gift_refunds_cents)}, cash out +${d((s) => s.cash.cash_out_cents)}`);
+  check('the unrefunded rest of each card counts as lapsed',
+    d((s) => s.gift_certificates.lapsed_cents) === 1000 + 8000, `lapsed +${d((s) => s.gift_certificates.lapsed_cents)}`);
+  check('lapsed value is earned revenue on the void date',
+    d((s) => s.earned.gift_lapsed_cents) === 9000 && d((s) => s.earned.total_revenue_cents) === 9000,
+    `lapsed income +${d((s) => s.earned.gift_lapsed_cents)}, revenue +${d((s) => s.earned.total_revenue_cents)}`);
+  check('voided cards drop out of the liability entirely',
+    d((s) => s.gift_certificates.outstanding_liability_cents) === -(6000 + 8000),
+    `liability ${d((s) => s.gift_certificates.outstanding_liability_cents)}`);
+  const saleAfter = await apiGet(saleDay);
+  check('voiding does not rewrite the month the cards were sold',
+    saleAfter.cash.from_gift_sales_cents === saleBefore.cash.from_gift_sales_cents,
+    `${saleBefore.cash.from_gift_sales_cents} -> ${saleAfter.cash.from_gift_sales_cents}`);
+
+  await clickInRow(cardA.code, 'Un-void');
+  await sleep(400);
+  await click('Restore card', 'document.getElementById("modal-root")');
+  await sleep(900);
+  a = await apiGet(`/gift-certificates/${cardA.id}`);
+  const restored = await apiGet(voidDay);
+  check('restoring a card removes its refund from the books',
+    !a.voided_at && a.void_refund_cents === 0 && restored.cash.gift_refunds_cents === beforeVoid.cash.gift_refunds_cents,
+    `voided ${a.voided_at}, refunds ${restored.cash.gift_refunds_cents}`);
+
+  /* 12. Signing out really ends the session */
   if (isProtected) {
     await click('Sign out');
     await sleep(1200);

@@ -80,6 +80,12 @@ happened:
 - Loading pre-paid funds works identically: cash the day the client pays you, a
   liability until they use it. Refunding what's left is cash out.
 - Buying inventory is cash out on the day you pay for it.
+- Voiding a gift card that still has value on it asks what happened to that value.
+  A refund is cash out on the day you void it. Anything not refunded lapses and
+  is earned revenue that day, on its own line, capped at what was actually paid
+  for the card, so a free or promotional card earns nothing by lapsing. Either way
+  the card stops counting as a liability, and the original sale stays as cash in
+  the month it was sold.
 
 So a month with heavy gift-card sales looks great on cash and ordinary on earnings,
 and the month those cards get redeemed looks the other way around. That is correct,

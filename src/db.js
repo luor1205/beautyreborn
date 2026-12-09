@@ -131,6 +131,12 @@ CREATE TABLE IF NOT EXISTS gift_certificates (
   recipient_client_id INTEGER REFERENCES clients(id),
   notes             TEXT NOT NULL DEFAULT '',
   voided_at         TEXT,
+  -- What happened to the balance left on a card when it was voided:
+  -- 'refund' (some or all paid back, the rest lapsed) or 'lapse' (nothing paid
+  -- back). NULL on cards voided before this was asked, and on cards with no balance.
+  void_outcome        TEXT,
+  void_refund_cents   INTEGER NOT NULL DEFAULT 0,
+  void_refund_method  TEXT NOT NULL DEFAULT '',
   created_at        TEXT NOT NULL DEFAULT (datetime('now'))
 );
 
@@ -220,5 +226,8 @@ function addColumn(table, column, definition) {
 
 addColumn('service_types', 'package_price_cents', 'INTEGER NOT NULL DEFAULT 0');
 addColumn('service_logs', 'rate', `TEXT NOT NULL DEFAULT 'standard'`);
+addColumn('gift_certificates', 'void_outcome', 'TEXT');
+addColumn('gift_certificates', 'void_refund_cents', 'INTEGER NOT NULL DEFAULT 0');
+addColumn('gift_certificates', 'void_refund_method', `TEXT NOT NULL DEFAULT ''`);
 
 export default db;

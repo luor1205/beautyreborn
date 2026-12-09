@@ -1,10 +1,16 @@
 import {
   api, el, card, pageHead, tile, money, prettyDate, dataTable, openForm, confirmDialog, toast,
   reload, clientName, titleCase, paymentOptions, todayISO, daysBetween, sum, button, pill,
+  fromCents, toCents,
 } from '../core.js';
 
 function status(g) {
-  if (g.voided_at) return pill('voided', 'muted');
+  if (g.voided_at) {
+    const what = g.void_outcome === 'refund'
+      ? `voided · ${money(g.void_refund_cents)} refunded`
+      : g.void_outcome === 'lapse' ? 'voided · lapsed' : 'voided';
+    return pill(what, 'muted');
+  }
   if (g.balance_cents <= 0) return pill('redeemed', 'good');
   if (g.expires_on && daysBetween(todayISO(), g.expires_on) < 0) return pill('expired', 'critical');
   if (g.redeemed_cents > 0) return pill('partly used', 'warning');
@@ -38,13 +44,83 @@ async function giftForm(existing) {
     onSubmit: async (data) => {
       await api(existing ? `/gift-certificates/${existing.id}` : '/gift-certificates', {
         method: existing ? 'PUT' : 'POST',
-        // The form has no void control, so carry the existing state through an edit.
-        body: { ...data, voided_at: existing?.voided_at || '' },
+        body: data,
       });
       toast(existing ? 'Gift card updated' : 'Gift card issued');
       reload();
     },
   });
+}
+
+/** Voiding a card with value left on it: ask whether that value was refunded or lapsed. */
+function voidForm(g) {
+  const refundMethods = paymentOptions.filter((o) => o.value !== 'gift_certificate');
+  openForm({
+    title: `Void ${g.code}`,
+    values: { void_date: todayISO() },
+    submitLabel: 'Void card',
+    fields: [
+      { type: 'note', label: `${g.code} still has ${money(g.balance_cents)} on it. Once voided it can no longer be redeemed.` },
+      { name: 'void_date', label: 'Date', type: 'date', required: true, span: 1 },
+      {
+        name: 'outcome', type: 'custom',
+        render: (wrap) => {
+          const outcome = el('select', { name: 'outcome', required: true },
+            el('option', { value: '' }, '— choose —'),
+            el('option', { value: 'refund' }, 'Refunded to the customer'),
+            el('option', { value: 'lapse' }, 'Lapsed — nothing paid back'));
+          const amount = el('input', { type: 'number', step: '0.01', min: '0.01', inputmode: 'decimal', value: fromCents(g.balance_cents) });
+          const method = el('select', {}, refundMethods.map((o) => el('option', { value: o.value }, o.label)));
+          method.value = g.payment_method !== 'gift_certificate' ? g.payment_method : 'card';
+          const refundFields = el('div', { class: 'modal-grid', style: 'display:none' },
+            el('label', { class: 'field' }, 'Amount refunded',
+              el('div', { class: 'money-input' }, amount),
+              el('span', { class: 'hint' }, `Up to ${money(g.balance_cents)}. Anything not refunded lapses.`)),
+            el('label', { class: 'field' }, 'Refunded by', method));
+          const hint = el('span', { class: 'hint' });
+          const sync = () => {
+            refundFields.style.display = outcome.value === 'refund' ? '' : 'none';
+            hint.textContent = outcome.value === 'refund'
+              ? 'Counts as cash out on the void date.'
+              : outcome.value === 'lapse' ? 'No money changes hands; the card simply stops being owed.' : '';
+          };
+          outcome.addEventListener('change', sync);
+          wrap.append(
+            el('label', { class: 'field' }, `What happened to the ${money(g.balance_cents)} left?`, outcome, hint),
+            refundFields);
+          return () => (outcome.value === 'refund'
+            ? { outcome: 'refund', refund_cents: toCents(amount.value), payment_method: method.value }
+            : { outcome: outcome.value });
+        },
+      },
+    ],
+    onSubmit: async (data) => {
+      // Thrown here rather than while collecting, so it shows in the form.
+      if (!data.outcome) throw new Error('Choose whether the balance was refunded or lapsed');
+      await api(`/gift-certificates/${g.id}/void`, { method: 'POST', body: { voided: 1, ...data } });
+      toast(data.outcome === 'refund'
+        ? `${g.code} voided, ${money(data.refund_cents)} refunded`
+        : `${g.code} voided, ${money(g.balance_cents)} lapsed`);
+      reload();
+    },
+  });
+}
+
+async function voidOrRestore(g) {
+  if (!g.voided_at) {
+    if (g.balance_cents > 0) return voidForm(g);
+    if (!(await confirmDialog(`Void ${g.code}? Nothing is left on it, so this only marks it as no longer valid.`, { confirmLabel: 'Void card' }))) return;
+    await api(`/gift-certificates/${g.id}/void`, { method: 'POST', body: { voided: 1 } });
+    toast(`${g.code} voided`);
+    return reload();
+  }
+  const undoRefund = g.void_refund_cents > 0
+    ? ` The ${money(g.void_refund_cents)} refund recorded on ${prettyDate(g.voided_at)} will be taken off the books.`
+    : '';
+  if (!(await confirmDialog(`Restore ${g.code}? Its ${money(g.balance_cents)} balance becomes redeemable again.${undoRefund}`, { confirmLabel: 'Restore card', danger: !!undoRefund }))) return;
+  await api(`/gift-certificates/${g.id}/void`, { method: 'POST', body: { voided: 0 } });
+  toast(`${g.code} restored`);
+  reload();
 }
 
 function redeemForm(g) {
@@ -137,13 +213,7 @@ export async function render() {
             !g.voided_at && g.balance_cents > 0 ? button('Redeem', () => redeemForm(g), 'link') : null,
             g.redeemed_cents > 0 ? button('History', () => showRedemptions(g), 'link') : null,
             button('Edit', () => giftForm(g), 'link'),
-            button(g.voided_at ? 'Un-void' : 'Void', async () => {
-              const voiding = !g.voided_at;
-              if (voiding && !(await confirmDialog(`Void ${g.code}? Its remaining ${money(g.balance_cents)} stops counting as a liability and it can no longer be redeemed.`, { confirmLabel: 'Void card' }))) return;
-              await api(`/gift-certificates/${g.id}/void`, { method: 'POST', body: { voided: voiding ? 1 : 0 } });
-              toast(voiding ? `${g.code} voided` : `${g.code} restored`);
-              reload();
-            }, 'link'),
+            button(g.voided_at ? 'Un-void' : 'Void', () => voidOrRestore(g), 'link'),
             g.redeemed_cents === 0 ? button('Delete', async () => {
               if (!(await confirmDialog(`Delete ${g.code}? Use Void instead if the card was really sold.`))) return;
               await api(`/gift-certificates/${g.id}`, { method: 'DELETE' });

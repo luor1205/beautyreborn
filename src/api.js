@@ -659,7 +659,7 @@ crud('/gift-certificates', {
       recipient_name: str(b.recipient_name),
       recipient_client_id: nullableId(b.recipient_client_id),
       notes: str(b.notes),
-      voided_at: str(b.voided_at) || null,
+      // Voiding goes through POST /:id/void only, so it is never set or cleared here.
     };
   },
 });
@@ -675,14 +675,57 @@ api.delete('/gift-certificates/:id', h((req) => {
   return { deleted: true };
 }));
 
-/** Toggle void. Voiding leaves history intact but blocks further redemption. */
+/**
+ * Void or un-void a card. Voiding leaves history intact but blocks further
+ * redemption. A card voided with value left on it must say what happened to that
+ * value: 'refund' pays some or all of it back (cash out on the void date, the rest
+ * lapses), 'lapse' pays nothing back. Un-voiding clears the outcome, refund included.
+ */
 api.post('/gift-certificates/:id/void', h((req) => {
   const id = int(req.params.id);
-  const voided = bool(req.body?.voided, 1);
-  const info = db
-    .prepare(`UPDATE gift_certificates SET voided_at = ? WHERE id = ?`)
-    .run(voided ? localDate() : null, id);
-  if (info.changes === 0) throw new HttpError(404, 'Not found');
+  const b = req.body || {};
+  const cert = db.prepare(`SELECT * FROM gift_certificate_balances WHERE id = ?`).get(id);
+  if (!cert) throw new HttpError(404, 'Not found');
+
+  if (!bool(b.voided, 1)) {
+    db.prepare(
+      `UPDATE gift_certificates
+       SET voided_at = NULL, void_outcome = NULL, void_refund_cents = 0, void_refund_method = ''
+       WHERE id = ?`
+    ).run(id);
+    return db.prepare(`SELECT * FROM gift_certificate_balances WHERE id = ?`).get(id);
+  }
+
+  if (cert.voided_at) throw bad(`${cert.code} is already voided`);
+  const voidDate = date(b.void_date, { field: 'void_date' }) || localDate();
+  if (voidDate < cert.issue_date) throw bad('A card cannot be voided before the day it was issued');
+
+  let outcome = null;
+  let refund = 0;
+  let method = '';
+  if (cert.balance_cents > 0) {
+    outcome = str(b.outcome).toLowerCase();
+    if (outcome !== 'refund' && outcome !== 'lapse') {
+      throw bad(`Say whether the $${(cert.balance_cents / 100).toFixed(2)} left on ${cert.code} was refunded or lapsed`);
+    }
+    if (outcome === 'refund') {
+      refund = int(b.refund_cents, cert.balance_cents);
+      if (refund <= 0) throw bad('Refund amount must be greater than zero');
+      if (refund > cert.balance_cents) {
+        throw bad(`Only $${(cert.balance_cents / 100).toFixed(2)} is left on ${cert.code} to refund`);
+      }
+      method = str(b.payment_method, 'card').toLowerCase();
+      if (!PAYMENT_METHODS.has(method) || method === 'gift_certificate') {
+        throw bad(`Unknown refund method "${method}"`);
+      }
+    }
+  }
+
+  db.prepare(
+    `UPDATE gift_certificates
+     SET voided_at = ?, void_outcome = ?, void_refund_cents = ?, void_refund_method = ?
+     WHERE id = ?`
+  ).run(voidDate, outcome, refund, method, id);
   return db.prepare(`SELECT * FROM gift_certificate_balances WHERE id = ?`).get(id);
 }));
 
@@ -776,19 +819,41 @@ function summary(from, to) {
   const operatingExpenses = scalar(
     `SELECT COALESCE(SUM(amount_cents), 0) v FROM expenses WHERE expense_date BETWEEN ? AND ?`, from, to);
 
+  // A sale is cash on the day it happened, even if the card is voided later:
+  // voiding must not rewrite a past month. Money paid back on voiding is cash out
+  // on the void date instead.
   const giftSoldCash = scalar(
     `SELECT COALESCE(SUM(amount_paid_cents), 0) v FROM gift_certificates
-     WHERE voided_at IS NULL AND issue_date BETWEEN ? AND ?`, from, to);
+     WHERE issue_date BETWEEN ? AND ?`, from, to);
   const giftFaceIssued = scalar(
     `SELECT COALESCE(SUM(face_value_cents), 0) v FROM gift_certificates
-     WHERE voided_at IS NULL AND issue_date BETWEEN ? AND ?`, from, to);
+     WHERE issue_date BETWEEN ? AND ?`, from, to);
   const giftRedeemed = scalar(
     `SELECT COALESCE(SUM(amount_cents), 0) v FROM gift_redemptions WHERE redeem_date BETWEEN ? AND ?`, from, to);
-  // Liability as of the end of the period, not just within it.
-  const giftOutstanding =
-    scalar(`SELECT COALESCE(SUM(face_value_cents), 0) v FROM gift_certificates
-            WHERE voided_at IS NULL AND issue_date <= ?`, to) -
-    scalar(`SELECT COALESCE(SUM(amount_cents), 0) v FROM gift_redemptions WHERE redeem_date <= ?`, to);
+  const giftRefunded = scalar(
+    `SELECT COALESCE(SUM(void_refund_cents), 0) v FROM gift_certificates
+     WHERE voided_at BETWEEN ? AND ?`, from, to);
+  // Whatever was left on a voided card and not paid back. Cards voided before the
+  // refund question existed recorded no refund, so all their balance counts here.
+  const giftLapsed = scalar(
+    `SELECT COALESCE(SUM(balance_cents - void_refund_cents), 0) v FROM gift_certificate_balances
+     WHERE voided_at BETWEEN ? AND ?`, from, to);
+  // Lapsed value is income on the void date, but only up to money actually kept:
+  // what was paid for the card, less what was already redeemed or refunded. A free
+  // or promotional card cannot earn more on lapsing than was ever collected for it.
+  const giftLapsedIncome = scalar(
+    `SELECT COALESCE(SUM(MAX(0, MIN(balance_cents - void_refund_cents,
+                                    amount_paid_cents - redeemed_cents - void_refund_cents))), 0) v
+     FROM gift_certificate_balances
+     WHERE voided_at BETWEEN ? AND ?`, from, to);
+  // Liability as of the end of the period, not just within it. A card voided by
+  // then owes nothing, so neither its face value nor its redemptions count.
+  const giftOutstanding = scalar(
+    `SELECT COALESCE(SUM(g.face_value_cents - COALESCE(
+              (SELECT SUM(r.amount_cents) FROM gift_redemptions r
+               WHERE r.gift_certificate_id = g.id AND r.redeem_date <= ?), 0)), 0) v
+     FROM gift_certificates g
+     WHERE g.issue_date <= ? AND (g.voided_at IS NULL OR g.voided_at > ?)`, to, to, to);
 
   // Pre-paid client credit behaves exactly like a gift card: cash when loaded,
   // revenue when spent, a liability in between.
@@ -812,7 +877,7 @@ function summary(from, to) {
      WHERE rate = 'package' AND service_date BETWEEN ? AND ?`, from, to);
 
   const cogs = retailCogs + backBarCost + wasteCost;
-  const revenueEarned = serviceRevenue + retailRevenue + gratuities;
+  const revenueEarned = serviceRevenue + retailRevenue + gratuities + giftLapsedIncome;
   const netIncome = revenueEarned - cogs - operatingExpenses;
 
   // Cash in: what clients actually paid today. Value funded by a gift card or by
@@ -820,7 +885,7 @@ function summary(from, to) {
   // and counted on its own line when it was loaded.
   const cashFromServices = serviceRevenue + gratuities - giftRedeemed - accountRedeemed;
   const cashIn = cashFromServices + retailRevenue + giftSoldCash + accountLoaded;
-  const cashOut = inventoryPurchases + operatingExpenses + accountRefunded;
+  const cashOut = inventoryPurchases + operatingExpenses + accountRefunded + giftRefunded;
 
   const inventoryValue = scalar(
     `SELECT COALESCE(SUM(s.qty_on_hand * s.unit_cost_cents), 0) v FROM product_stock s`);
@@ -835,6 +900,7 @@ function summary(from, to) {
       service_revenue_cents: serviceRevenue,
       retail_revenue_cents: retailRevenue,
       gratuities_cents: gratuities,
+      gift_lapsed_cents: giftLapsedIncome,
       total_revenue_cents: revenueEarned,
       retail_cogs_cents: retailCogs,
       back_bar_cost_cents: backBarCost,
@@ -854,6 +920,7 @@ function summary(from, to) {
       inventory_purchases_cents: inventoryPurchases,
       operating_expenses_cents: operatingExpenses,
       account_refunds_cents: accountRefunded,
+      gift_refunds_cents: giftRefunded,
       cash_out_cents: cashOut,
       net_cash_cents: cashIn - cashOut,
     },
@@ -869,6 +936,8 @@ function summary(from, to) {
       face_issued_cents: giftFaceIssued,
       cash_collected_cents: giftSoldCash,
       redeemed_cents: giftRedeemed,
+      refunded_cents: giftRefunded,
+      lapsed_cents: giftLapsed,
       outstanding_liability_cents: giftOutstanding,
     },
     inventory_value_cents: inventoryValue,
@@ -967,9 +1036,10 @@ api.get('/reports/monthly', h((req) => {
          UNION SELECT substr(tx_date, 1, 7) FROM inventory_tx WHERE tx_date BETWEEN ? AND ?
          UNION SELECT substr(expense_date, 1, 7) FROM expenses WHERE expense_date BETWEEN ? AND ?
          UNION SELECT substr(issue_date, 1, 7) FROM gift_certificates WHERE issue_date BETWEEN ? AND ?
+         UNION SELECT substr(voided_at, 1, 7) FROM gift_certificates WHERE voided_at BETWEEN ? AND ?
        ) ORDER BY m`
     )
-    .all(from, to, from, to, from, to, from, to)
+    .all(from, to, from, to, from, to, from, to, from, to)
     .map((r) => r.m);
 
   return months.map((m) => {

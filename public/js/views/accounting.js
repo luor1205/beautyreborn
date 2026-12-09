@@ -61,6 +61,7 @@ export async function render() {
         line('Service revenue', e.service_revenue_cents, { sub: true }),
         line('Retail product sales', e.retail_revenue_cents, { sub: true }),
         line('Gratuities', e.gratuities_cents, { sub: true }),
+        line('Lapsed gift card value', e.gift_lapsed_cents, { sub: true }),
         line('Total revenue', e.total_revenue_cents, { total: true }),
         line('Product sold at cost', e.retail_cogs_cents, { sub: true, negate: true }),
         line('Back-bar product used in treatments', e.back_bar_cost_cents, { sub: true, negate: true }),
@@ -78,6 +79,7 @@ export async function render() {
         line('Inventory purchased', c.inventory_purchases_cents, { sub: true, negate: true }),
         line('Operating expenses', c.operating_expenses_cents, { sub: true, negate: true }),
         line('Pre-paid funds refunded', c.account_refunds_cents, { sub: true, negate: true }),
+        line('Gift cards refunded on voiding', c.gift_refunds_cents, { sub: true, negate: true }),
         line('Cash out', c.cash_out_cents, { total: true }),
         line('Net cash movement', c.net_cash_cents, { total: true }),
       ])));
@@ -155,6 +157,8 @@ export async function render() {
         line('Face value issued', g.face_issued_cents, { sub: true }),
         line('Cash collected on issue', g.cash_collected_cents, { sub: true }),
         line('Redeemed in this period', g.redeemed_cents, { sub: true }),
+        line('Refunded when voided', g.refunded_cents, { sub: true }),
+        line('Lapsed when voided', g.lapsed_cents, { sub: true }),
         line('Outstanding liability', g.outstanding_liability_cents, { total: true }),
       ])),
       card('Inventory', statement('Valued at what you paid for it.', [
