@@ -615,6 +615,15 @@ try {
   const saleRedemption = (await apiGet(`/gift-certificates/${cardG.id}/redemptions`))[0];
   check('a sale paid with a gift card takes it off the card', g.balance_cents === 3500, `balance ${g.balance_cents}`);
   check('the redemption is linked to the sale', !!saleRedemption?.inventory_tx_id, `inventory_tx_id ${saleRedemption?.inventory_tx_id}`);
+  await click('All');
+  await sleep(700);
+  const paidByCell = await js(`(() => {
+    const row = [...document.querySelectorAll('tr')].find((r) => r.textContent.includes(${JSON.stringify(product.name)})
+      && r.textContent.includes('gift $25.00'));
+    return row ? row.textContent : '';
+  })()`);
+  check('the movements table shows what the sale took that day and the gift card part',
+    paidByCell.includes('Cash $15.00') && paidByCell.includes('gift $25.00'), paidByCell.slice(0, 160) || 'no row');
 
   const afterSale = await apiGet(retailDay);
   const ds = (f) => f(afterSale) - f(beforeSale);

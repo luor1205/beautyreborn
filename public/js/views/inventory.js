@@ -177,6 +177,17 @@ export async function render() {
         { key: 'qty', label: 'Qty', align: 'num', render: (t) => `${t.qty > 0 ? '+' : ''}${Number(t.qty.toFixed(2))}` },
         { key: 'cost', label: 'Cost value', align: 'num', render: (t) => money(Math.abs(t.qty) * t.unit_cost_cents) },
         { key: 'revenue', label: 'Sale value', align: 'num', render: (t) => (t.tx_type === 'sale' ? money(Math.abs(t.qty) * t.unit_price_cents) : '—') },
+        {
+          // Same as the services list: what was taken that day, and gift card value apart.
+          key: 'payment_method', label: 'Paid by',
+          render: (t) => {
+            if (t.tx_type !== 'sale') return '—';
+            const today = Math.abs(t.qty) * t.unit_price_cents - t.gift_applied_cents;
+            return el('span', { style: 'display:inline-flex;gap:5px;align-items:center;flex-wrap:wrap' },
+              today > 0 ? `${t.payment_method ? titleCase(t.payment_method) : 'Not recorded'} ${money(today)}` : null,
+              t.gift_applied_cents ? pill(`gift ${money(t.gift_applied_cents)}`, 'good') : null);
+          },
+        },
         { key: 'client_name', label: 'Client', render: (t) => (t.client_id ? el('a', { href: `#/clients/${t.client_id}` }, t.client_name) : '—') },
         { key: 'note', label: 'Note', cls: 'wrap', render: (t) => t.note || (t.service_log_id ? 'Used in a logged service' : '') },
         {
