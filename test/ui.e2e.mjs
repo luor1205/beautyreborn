@@ -478,6 +478,23 @@ try {
     !a.voided_at && a.void_refund_cents === 0 && restored.cash.gift_refunds_cents === beforeVoid.cash.gift_refunds_cents,
     `voided ${a.voided_at}, refunds ${restored.cash.gift_refunds_cents}`);
 
+  // A face value below what has been spent would leave a negative balance.
+  await clickInRow(cardA.code, 'Edit');
+  await sleep(500);
+  await setField('Face value', '30');
+  await click('Save changes', 'document.getElementById("modal-root")');
+  await sleep(700);
+  a = await apiGet(`/gift-certificates/${cardA.id}`);
+  check('face value cannot drop below what was redeemed',
+    /already been redeemed/.test(String(await modalError())) && a.face_value_cents === 10000,
+    `${await modalError()} (face ${a.face_value_cents})`);
+  await setField('Face value', '40');
+  await click('Save changes', 'document.getElementById("modal-root")');
+  await sleep(900);
+  a = await apiGet(`/gift-certificates/${cardA.id}`);
+  check('face value can drop to exactly what was redeemed', a.face_value_cents === 4000 && a.balance_cents === 0,
+    `face ${a.face_value_cents}, balance ${a.balance_cents}`);
+
   /* 12. Signing out really ends the session */
   if (isProtected) {
     await click('Sign out');

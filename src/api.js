@@ -86,7 +86,7 @@ const h = (fn) => (req, res, next) => {
  * Registers GET /path, GET /path/:id, POST /path, PUT /path/:id, DELETE /path/:id.
  * `parse` turns a request body into a flat column->value object.
  */
-function crud(path, { table, parse, listSql, oneSql, orderBy = 'id DESC', skipDelete = false }) {
+function crud(path, { table, parse, listSql, oneSql, orderBy = 'id DESC', skipDelete = false, beforeUpdate }) {
   const list = listSql || `SELECT * FROM ${table}`;
   const one = oneSql || list;
 
@@ -111,6 +111,7 @@ function crud(path, { table, parse, listSql, oneSql, orderBy = 'id DESC', skipDe
   api.put(`${path}/:id`, h((req) => {
     const id = int(req.params.id);
     const data = parse(req.body || {});
+    beforeUpdate?.(id, data);
     const cols = Object.keys(data);
     const info = db
       .prepare(`UPDATE ${table} SET ${cols.map((c) => `${c} = ?`).join(', ')} WHERE id = ?`)
@@ -661,6 +662,17 @@ crud('/gift-certificates', {
       notes: str(b.notes),
       // Voiding goes through POST /:id/void only, so it is never set or cleared here.
     };
+  },
+  // A card's balance is face value minus redemptions, so lowering the face value
+  // below what has been spent would leave a negative balance.
+  beforeUpdate: (id, data) => {
+    const cert = db.prepare(`SELECT code, redeemed_cents FROM gift_certificate_balances WHERE id = ?`).get(id);
+    if (cert && data.face_value_cents < cert.redeemed_cents) {
+      throw bad(
+        `$${(cert.redeemed_cents / 100).toFixed(2)} has already been redeemed from ${cert.code}, ` +
+        `so the face value can't be less than that.`
+      );
+    }
   },
 });
 
