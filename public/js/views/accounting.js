@@ -61,6 +61,7 @@ export async function render() {
         line('Service revenue', e.service_revenue_cents, { sub: true }),
         line('Retail product sales', e.retail_revenue_cents, { sub: true }),
         line('Gratuities', e.gratuities_cents, { sub: true }),
+        line('Gift card value redeemed outside a visit or sale', e.gift_redeemed_other_cents, { sub: true }),
         line('Lapsed gift card value', e.gift_lapsed_cents, { sub: true }),
         line('Total revenue', e.total_revenue_cents, { total: true }),
         line('Product sold at cost', e.retail_cogs_cents, { sub: true, negate: true }),

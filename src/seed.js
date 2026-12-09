@@ -156,13 +156,37 @@ const run = db.transaction(() => {
        VALUES (?, ?, ?, ?, ?, 'card', ?, ?, ?, ?)`
     ).run(code, issued, expires, dollars(face), dollars(paid), pName, pId, rName, rId).lastInsertRowid);
 
-  const redeem = (giftId, date, amount) =>
-    db.prepare(
-      `INSERT INTO gift_redemptions (gift_certificate_id, redeem_date, amount_cents, note)
-       VALUES (?, ?, ?, 'Demo redemption')`
-    ).run(giftId, date, dollars(amount));
-  redeem(gifts[0], iso(-95), 150);
-  redeem(gifts[1], iso(-40), 125);
+  /* Each card is spent on its recipient's visits, nearest the given date first,
+     so the redemptions sit on visits the way they would in real use. */
+  const redeem = (giftId, recipientId, near, amount) => {
+    let left = dollars(amount);
+    const visits = db.prepare(
+      `SELECT s.id, s.service_date, s.price_cents
+              - COALESCE((SELECT SUM(r.amount_cents) FROM gift_redemptions r WHERE r.service_log_id = s.id), 0) AS open
+       FROM service_logs s
+       WHERE s.client_id = ? AND s.service_date >= (SELECT issue_date FROM gift_certificates WHERE id = ?)
+       ORDER BY ABS(julianday(s.service_date) - julianday(?))`
+    ).all(recipientId, giftId, near);
+    for (const v of visits) {
+      const take = Math.min(left, v.open);
+      if (take <= 0) continue;
+      db.prepare(
+        `INSERT INTO gift_redemptions (gift_certificate_id, service_log_id, redeem_date, amount_cents, note)
+         VALUES (?, ?, ?, ?, '')`
+      ).run(giftId, v.id, v.service_date, take);
+      left -= take;
+      if (left === 0) break;
+    }
+    // Too few visits to absorb it: the rest is a plain redemption, revenue on its own.
+    if (left > 0) {
+      db.prepare(
+        `INSERT INTO gift_redemptions (gift_certificate_id, redeem_date, amount_cents, note)
+         VALUES (?, ?, ?, 'Demo redemption')`
+      ).run(giftId, near, left);
+    }
+  };
+  redeem(gifts[0], clientIds[3], iso(-95), 150);
+  redeem(gifts[1], clientIds[5], iso(-40), 125);
 
   const expenses = [
     ['Rent', 'Suite 204 Lease', 1450],

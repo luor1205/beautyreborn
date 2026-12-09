@@ -413,10 +413,11 @@ try {
   const beforeVoid = await apiGet(voidDay);
   const saleBefore = await apiGet(saleDay);
 
-  /** Click a button in the gift card table row for this code. */
+  /** Click a button in the first table row that mentions this text and has that button. */
   const clickInRow = (code, text) => js(`(() => {
-    const row = [...document.querySelectorAll('table.data tbody tr')].find(r => r.textContent.includes(${JSON.stringify(code)}));
-    const btn = row && [...row.querySelectorAll('button')].find(b => b.textContent.trim() === ${JSON.stringify(text)});
+    const has = (r) => [...r.querySelectorAll('button')].find(b => b.textContent.trim() === ${JSON.stringify(text)});
+    const row = [...document.querySelectorAll('table.data tbody tr')].find(r => r.textContent.includes(${JSON.stringify(code)}) && has(r));
+    const btn = row && has(row);
     if (!btn) throw new Error('no ' + ${JSON.stringify(JSON.stringify(text))} + ' button for ' + ${JSON.stringify(code)});
     btn.click(); return true;
   })()`);
@@ -495,7 +496,57 @@ try {
   check('face value can drop to exactly what was redeemed', a.face_value_cents === 4000 && a.balance_cents === 0,
     `face ${a.face_value_cents}, balance ${a.balance_cents}`);
 
-  /* 12. Signing out really ends the session */
+  /* 12. A gift card paying for a retail sale, and a redemption tied to nothing */
+  const cardG = await post('/gift-certificates', { code: `GC-RETAIL-${tag}`, issue_date: '2026-10-13', face_value_cents: 6000 });
+  const product = (await apiGet('/products')).find((p) => p.active && p.retail_price_cents > 0);
+  const retailDay = '/reports/summary?from=2026-10-14&to=2026-10-14';
+  const beforeSale = await apiGet(retailDay);
+
+  await goto('#/inventory');
+  await clickInRow(product.name, 'Sell');
+  await sleep(500);
+  await setField('Date', '2026-10-14');
+  await setField('Quantity sold', '1');
+  await setField('Price per unit', '40');
+  await setField('Paid with gift card', String(cardG.id));
+  await setField('Amount from gift card', '25');
+  await click('Sell to a client', 'document.getElementById("modal-root")');
+  await sleep(900);
+  let g = await apiGet(`/gift-certificates/${cardG.id}`);
+  const saleRedemption = (await apiGet(`/gift-certificates/${cardG.id}/redemptions`))[0];
+  check('a sale paid with a gift card takes it off the card', g.balance_cents === 3500, `balance ${g.balance_cents}`);
+  check('the redemption is linked to the sale', !!saleRedemption?.inventory_tx_id, `inventory_tx_id ${saleRedemption?.inventory_tx_id}`);
+
+  const afterSale = await apiGet(retailDay);
+  const ds = (f) => f(afterSale) - f(beforeSale);
+  check('the sale is revenue at its full price',
+    ds((s) => s.earned.retail_revenue_cents) === 4000 && ds((s) => s.earned.total_revenue_cents) === 4000,
+    `retail +${ds((s) => s.earned.retail_revenue_cents)}, total +${ds((s) => s.earned.total_revenue_cents)}`);
+  check('retail cash counts only what the client paid that day',
+    ds((s) => s.cash.from_retail_cents) === 1500 && ds((s) => s.cash.from_services_cents) === 0,
+    `retail cash +${ds((s) => s.cash.from_retail_cents)}, services cash +${ds((s) => s.cash.from_services_cents)}`);
+
+  await goto('#/gift-certificates');
+  await clickInRow(cardG.code, 'Redeem');
+  await sleep(400);
+  await setField('Date', '2026-10-14');
+  await setField('Amount redeemed', '10');
+  await click('Record redemption', 'document.getElementById("modal-root")');
+  await sleep(900);
+  const afterOther = await apiGet(retailDay);
+  const dr = (f) => f(afterOther) - f(afterSale);
+  check('a redemption tied to nothing is revenue on its own',
+    dr((s) => s.earned.gift_redeemed_other_cents) === 1000 && dr((s) => s.earned.total_revenue_cents) === 1000,
+    `own line +${dr((s) => s.earned.gift_redeemed_other_cents)}, total +${dr((s) => s.earned.total_revenue_cents)}`);
+  check('and it moves no cash', dr((s) => s.cash.cash_in_cents) === 0 && dr((s) => s.cash.net_cash_cents) === 0,
+    `cash in +${dr((s) => s.cash.cash_in_cents)}`);
+
+  await js(`fetch('/api/inventory-tx/${saleRedemption.inventory_tx_id}', { method: 'DELETE' }).then(r => r.status)`);
+  await sleep(400);
+  g = await apiGet(`/gift-certificates/${cardG.id}`);
+  check('deleting the sale puts the value back on the card', g.balance_cents === 5000, `balance ${g.balance_cents}`);
+
+  /* 13. Signing out really ends the session */
   if (isProtected) {
     await click('Sign out');
     await sleep(1200);

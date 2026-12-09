@@ -129,7 +129,7 @@ function redeemForm(g) {
     values: { redeem_date: todayISO(), amount_cents: g.balance_cents },
     submitLabel: 'Record redemption',
     fields: [
-      { type: 'note', label: `Balance available: ${money(g.balance_cents)}. For a treatment, record the redemption on the service instead so it lands in the right revenue line.` },
+      { type: 'note', label: `Balance available: ${money(g.balance_cents)}. For a treatment, apply the card on the visit; for a product, use Sell on the Inventory page. Use this for anything else, such as a fee taken from the card: it counts as revenue on its own.` },
       { name: 'redeem_date', label: 'Date', type: 'date', required: true, span: 1 },
       { name: 'amount_cents', label: 'Amount redeemed', type: 'money', required: true, span: 1 },
       { name: 'note', label: 'What it went toward', type: 'text' },
@@ -156,11 +156,13 @@ async function showRedemptions(g) {
             { key: 'redeem_date', label: 'Date', render: (r) => prettyDate(r.redeem_date) },
             { key: 'amount_cents', label: 'Amount', align: 'num', render: (r) => money(r.amount_cents), foot: (rs) => money(sum(rs, (r) => r.amount_cents)) },
             { key: 'client_name', label: 'Client', render: (r) => r.client_name || '—' },
-            { key: 'note', label: 'Note', cls: 'wrap', render: (r) => r.note || (r.service_log_id ? 'Applied to a service' : '') },
+            { key: 'note', label: 'Note', cls: 'wrap', render: (r) => r.note || (r.service_log_id ? 'Applied to a service' : r.product_name ? `Retail: ${r.product_name}` : '') },
             {
               key: 'actions', label: '',
               render: (r) => (r.service_log_id
                 ? el('span', { class: 'hint' }, 'edit on the service')
+                : r.inventory_tx_id
+                ? el('span', { class: 'hint' }, 'delete the sale to undo')
                 : button('Delete', async () => {
                     await api(`/gift-redemptions/${r.id}`, { method: 'DELETE' });
                     toast('Redemption removed');

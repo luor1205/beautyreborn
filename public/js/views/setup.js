@@ -126,7 +126,7 @@ export async function render() {
         el('li', {}, el('strong', {}, 'Service price'), ' is revenue on the day of the treatment.'),
         el('li', {}, el('strong', {}, 'Gratuity'), ' is tracked separately on every service and included in revenue, since you are the one performing the work.'),
         el('li', {}, el('strong', {}, 'Selling a gift card'), ' brings in cash but is not revenue yet — it sits as a liability until the card is used.'),
-        el('li', {}, el('strong', {}, 'Redeeming a gift card'), ' is revenue with no cash, which is why the earned and cash statements differ.'),
+        el('li', {}, el('strong', {}, 'Redeeming a gift card'), ' is revenue with no cash, which is why the earned and cash statements differ. Apply a card on the visit, or on the Sell form for a product, and that visit or sale is the revenue. A redemption made on the Gift cards page alone counts as revenue on its own line.'),
         el('li', {}, el('strong', {}, 'Voiding a gift card'), ' with value left on it asks whether that value was refunded or lapsed. A refund is cash out on the day you void the card. Lapsed value is revenue that day, up to what was actually paid for the card. The original sale stays as cash in the month it happened.'),
         el('li', {}, el('strong', {}, 'Loading pre-paid funds'), ' works the same way: cash when the client pays you, a liability until they use it, revenue as they do. Each visit paid from credit earns the package price you set above.'),
         el('li', {}, el('strong', {}, 'Receiving stock'), ' is cash out; product only becomes a cost once it is sold, used in a treatment, or written off.'),

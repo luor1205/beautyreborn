@@ -144,6 +144,9 @@ CREATE TABLE IF NOT EXISTS gift_redemptions (
   id                   INTEGER PRIMARY KEY,
   gift_certificate_id  INTEGER NOT NULL REFERENCES gift_certificates(id) ON DELETE CASCADE,
   service_log_id       INTEGER REFERENCES service_logs(id) ON DELETE SET NULL,
+  -- Set when the card paid for a retail sale. Linked to neither a visit nor a
+  -- sale, a redemption is revenue in its own right (e.g. a fee taken from the card).
+  inventory_tx_id      INTEGER REFERENCES inventory_tx(id),
   redeem_date          TEXT NOT NULL,
   amount_cents         INTEGER NOT NULL,
   note                 TEXT NOT NULL DEFAULT '',
@@ -226,6 +229,7 @@ function addColumn(table, column, definition) {
 
 addColumn('service_types', 'package_price_cents', 'INTEGER NOT NULL DEFAULT 0');
 addColumn('service_logs', 'rate', `TEXT NOT NULL DEFAULT 'standard'`);
+addColumn('gift_redemptions', 'inventory_tx_id', 'INTEGER REFERENCES inventory_tx(id)');
 addColumn('gift_certificates', 'void_outcome', 'TEXT');
 addColumn('gift_certificates', 'void_refund_cents', 'INTEGER NOT NULL DEFAULT 0');
 addColumn('gift_certificates', 'void_refund_method', `TEXT NOT NULL DEFAULT ''`);

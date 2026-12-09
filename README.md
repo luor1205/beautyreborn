@@ -70,6 +70,10 @@ happened:
 - Product becomes a *cost* only when it is sold, used in a treatment, or written
   off — not when it is bought.
 - Redeeming a gift card **is** revenue, even though no money changes hands that day.
+  Apply it on the visit or, for a product, with *Paid with gift card* on the Sell
+  form: the visit or sale carries the revenue and the card covers part of what the
+  client owes. A redemption made on the Gift cards page itself, tied to neither, is
+  counted as revenue on its own line.
 - Spending pre-paid credit is revenue too, at the package price for that service.
 
 **Cash basis** is what actually hit the bank:

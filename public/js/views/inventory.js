@@ -44,6 +44,9 @@ const MOVEMENTS = {
 async function movementForm(product, type) {
   const spec = MOVEMENTS[type];
   const clients = type === 'sale' ? (await api('/clients')).filter((c) => c.active) : [];
+  const openCards = type === 'sale'
+    ? (await api('/gift-certificates')).filter((g) => !g.voided_at && g.balance_cents > 0)
+    : [];
 
   openForm({
     title: `${spec.title} — ${product.name}`,
@@ -66,9 +69,24 @@ async function movementForm(product, type) {
         name: 'client_id', label: 'Client', type: 'select', span: 1,
         options: [{ value: '', label: '— walk-in —' }, ...clients.map((c) => ({ value: c.id, label: clientName(c) }))],
       } : null,
+      type === 'sale' && openCards.length ? {
+        name: 'gift_certificate_id', label: 'Paid with gift card', type: 'select', span: 1,
+        options: [{ value: '', label: '— none —' },
+          ...openCards.map((g) => ({ value: g.id, label: `${g.code} (${money(g.balance_cents)} left)` }))],
+      } : null,
+      type === 'sale' && openCards.length ? {
+        name: 'gift_applied_cents', label: 'Amount from gift card', type: 'money', span: 1,
+        hint: 'The rest is what the client pays today',
+      } : null,
       { name: 'note', label: 'Note', type: 'text' },
     ].filter(Boolean),
     onSubmit: async (data) => {
+      if (data.gift_certificate_id && !(data.gift_applied_cents > 0)) {
+        throw new Error('Enter how much came off the gift card');
+      }
+      if (!data.gift_certificate_id && data.gift_applied_cents > 0) {
+        throw new Error('Choose which gift card paid for this');
+      }
       await api('/inventory-tx', { method: 'POST', body: { ...data, product_id: product.id, tx_type: type } });
       toast(`${spec.verb} ${data.qty} ${product.unit} of ${product.name}`);
       reload();

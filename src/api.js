@@ -573,7 +573,9 @@ const OUTBOUND = new Set(['sale', 'use', 'waste']);
 
 const INVENTORY_LIST = `
   SELECT t.*, p.name AS product_name, p.unit,
-         TRIM(c.first_name || ' ' || c.last_name) AS client_name
+         TRIM(c.first_name || ' ' || c.last_name) AS client_name,
+         COALESCE((SELECT SUM(r.amount_cents) FROM gift_redemptions r
+                   WHERE r.inventory_tx_id = t.id), 0) AS gift_applied_cents
   FROM inventory_tx t
   JOIN products p ON p.id = t.product_id
   LEFT JOIN clients c ON c.id = t.client_id`;
@@ -604,29 +606,59 @@ api.post('/inventory-tx', h((req, res) => {
   // 'adjust' is the only type where the caller controls the sign.
   const qty = type === 'adjust' ? magnitude : OUTBOUND.has(type) ? -Math.abs(magnitude) : Math.abs(magnitude);
 
-  const info = db
-    .prepare(
-      `INSERT INTO inventory_tx
-         (tx_date, product_id, tx_type, qty, unit_cost_cents, unit_price_cents, client_id, note)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
-    )
-    .run(
-      date(b.tx_date, { required: true, field: 'tx_date' }),
-      productId,
-      type,
-      qty,
-      int(b.unit_cost_cents, product.unit_cost_cents),
-      int(b.unit_price_cents, type === 'sale' ? product.retail_price_cents : 0),
-      nullableId(b.client_id),
-      str(b.note)
-    );
-  res.status(201).json(db.prepare(`SELECT * FROM (${INVENTORY_LIST}) WHERE id = ?`).get(info.lastInsertRowid));
+  const txDate = date(b.tx_date, { required: true, field: 'tx_date' });
+  const unitPrice = int(b.unit_price_cents, type === 'sale' ? product.retail_price_cents : 0);
+
+  const id = db.transaction(() => {
+    const info = db
+      .prepare(
+        `INSERT INTO inventory_tx
+           (tx_date, product_id, tx_type, qty, unit_cost_cents, unit_price_cents, client_id, note)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
+      )
+      .run(
+        txDate,
+        productId,
+        type,
+        qty,
+        int(b.unit_cost_cents, product.unit_cost_cents),
+        unitPrice,
+        nullableId(b.client_id),
+        str(b.note)
+      );
+
+    // A sale paid partly or wholly with a gift card: the redemption is tied to
+    // the sale, so retail cash only counts what the client paid that day.
+    const certId = nullableId(b.gift_certificate_id);
+    const applied = int(b.gift_applied_cents);
+    if (type === 'sale' && certId && applied > 0) {
+      const cert = db.prepare(`SELECT * FROM gift_certificate_balances WHERE id = ?`).get(certId);
+      if (!cert) throw bad('Gift certificate not found');
+      if (cert.voided_at) throw bad(`Gift certificate ${cert.code} has been voided`);
+      if (applied > cert.balance_cents) {
+        throw bad(`Gift certificate ${cert.code} has only $${(cert.balance_cents / 100).toFixed(2)} left`);
+      }
+      const saleTotal = Math.round(Math.abs(qty) * unitPrice);
+      if (applied > saleTotal) throw bad('Gift amount cannot exceed the sale total');
+      db.prepare(
+        `INSERT INTO gift_redemptions (gift_certificate_id, inventory_tx_id, redeem_date, amount_cents, note)
+         VALUES (?, ?, ?, ?, ?)`
+      ).run(certId, info.lastInsertRowid, txDate, applied, `Retail: ${product.name}`);
+    }
+    return info.lastInsertRowid;
+  })();
+  res.status(201).json(db.prepare(`SELECT * FROM (${INVENTORY_LIST}) WHERE id = ?`).get(id));
 }));
 
 api.delete('/inventory-tx/:id', h((req) => {
-  const info = db.prepare(`DELETE FROM inventory_tx WHERE id = ?`).run(int(req.params.id));
-  if (info.changes === 0) throw new HttpError(404, 'Not found');
-  return { deleted: true };
+  const id = int(req.params.id);
+  return db.transaction(() => {
+    // Gift card value that paid for this sale goes back on the card.
+    db.prepare(`DELETE FROM gift_redemptions WHERE inventory_tx_id = ?`).run(id);
+    const info = db.prepare(`DELETE FROM inventory_tx WHERE id = ?`).run(id);
+    if (info.changes === 0) throw new HttpError(404, 'Not found');
+    return { deleted: true };
+  })();
 }));
 
 /* ------------------------------------------------------- gift certificates */
@@ -762,10 +794,13 @@ api.post('/gift-certificates/:id/redeem', h((req, res) => {
 api.get('/gift-certificates/:id/redemptions', h((req) =>
   db
     .prepare(
-      `SELECT r.*, s.service_date, TRIM(c.first_name || ' ' || c.last_name) AS client_name
+      `SELECT r.*, s.service_date, p.name AS product_name,
+              TRIM(c.first_name || ' ' || c.last_name) AS client_name
        FROM gift_redemptions r
        LEFT JOIN service_logs s ON s.id = r.service_log_id
-       LEFT JOIN clients c ON c.id = s.client_id
+       LEFT JOIN inventory_tx t ON t.id = r.inventory_tx_id
+       LEFT JOIN products p ON p.id = t.product_id
+       LEFT JOIN clients c ON c.id = COALESCE(s.client_id, t.client_id)
        WHERE r.gift_certificate_id = ?
        ORDER BY r.redeem_date DESC, r.id DESC`
     )
@@ -773,8 +808,12 @@ api.get('/gift-certificates/:id/redemptions', h((req) =>
 ));
 
 api.delete('/gift-redemptions/:id', h((req) => {
-  const info = db.prepare(`DELETE FROM gift_redemptions WHERE id = ?`).run(int(req.params.id));
-  if (info.changes === 0) throw new HttpError(404, 'Not found');
+  const row = db.prepare(`SELECT * FROM gift_redemptions WHERE id = ?`).get(int(req.params.id));
+  if (!row) throw new HttpError(404, 'Not found');
+  // Removing only the redemption would leave its visit or sale counted as paid by card.
+  if (row.service_log_id) throw bad('This was applied to a visit. Edit or delete the visit instead.');
+  if (row.inventory_tx_id) throw bad('This paid for a retail sale. Delete the sale instead.');
+  db.prepare(`DELETE FROM gift_redemptions WHERE id = ?`).run(row.id);
   return { deleted: true };
 }));
 
@@ -842,6 +881,16 @@ function summary(from, to) {
      WHERE issue_date BETWEEN ? AND ?`, from, to);
   const giftRedeemed = scalar(
     `SELECT COALESCE(SUM(amount_cents), 0) v FROM gift_redemptions WHERE redeem_date BETWEEN ? AND ?`, from, to);
+  // Split by what the card paid for. On a visit or a sale, that line already
+  // carries the revenue, so the card only reduces the cash collected for it.
+  // Applied to neither, the redemption itself is the revenue.
+  const giftOnVisits = scalar(
+    `SELECT COALESCE(SUM(amount_cents), 0) v FROM gift_redemptions
+     WHERE service_log_id IS NOT NULL AND redeem_date BETWEEN ? AND ?`, from, to);
+  const giftOnSales = scalar(
+    `SELECT COALESCE(SUM(amount_cents), 0) v FROM gift_redemptions
+     WHERE service_log_id IS NULL AND inventory_tx_id IS NOT NULL AND redeem_date BETWEEN ? AND ?`, from, to);
+  const giftOnOther = giftRedeemed - giftOnVisits - giftOnSales;
   const giftRefunded = scalar(
     `SELECT COALESCE(SUM(void_refund_cents), 0) v FROM gift_certificates
      WHERE voided_at BETWEEN ? AND ?`, from, to);
@@ -889,14 +938,15 @@ function summary(from, to) {
      WHERE rate = 'package' AND service_date BETWEEN ? AND ?`, from, to);
 
   const cogs = retailCogs + backBarCost + wasteCost;
-  const revenueEarned = serviceRevenue + retailRevenue + gratuities + giftLapsedIncome;
+  const revenueEarned = serviceRevenue + retailRevenue + gratuities + giftOnOther + giftLapsedIncome;
   const netIncome = revenueEarned - cogs - operatingExpenses;
 
   // Cash in: what clients actually paid today. Value funded by a gift card or by
-  // pre-paid credit was collected earlier, so it is netted out of service cash
-  // and counted on its own line when it was loaded.
-  const cashFromServices = serviceRevenue + gratuities - giftRedeemed - accountRedeemed;
-  const cashIn = cashFromServices + retailRevenue + giftSoldCash + accountLoaded;
+  // pre-paid credit was collected earlier, so it is netted out of the visit or
+  // sale it paid for and counted on its own line when it was sold or loaded.
+  const cashFromServices = serviceRevenue + gratuities - giftOnVisits - accountRedeemed;
+  const cashFromRetail = retailRevenue - giftOnSales;
+  const cashIn = cashFromServices + cashFromRetail + giftSoldCash + accountLoaded;
   const cashOut = inventoryPurchases + operatingExpenses + accountRefunded + giftRefunded;
 
   const inventoryValue = scalar(
@@ -912,6 +962,7 @@ function summary(from, to) {
       service_revenue_cents: serviceRevenue,
       retail_revenue_cents: retailRevenue,
       gratuities_cents: gratuities,
+      gift_redeemed_other_cents: giftOnOther,
       gift_lapsed_cents: giftLapsedIncome,
       total_revenue_cents: revenueEarned,
       retail_cogs_cents: retailCogs,
@@ -925,7 +976,7 @@ function summary(from, to) {
     },
     cash: {
       from_services_cents: cashFromServices,
-      from_retail_cents: retailRevenue,
+      from_retail_cents: cashFromRetail,
       from_gift_sales_cents: giftSoldCash,
       from_account_loads_cents: accountLoaded,
       cash_in_cents: cashIn,
