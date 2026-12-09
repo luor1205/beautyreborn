@@ -129,9 +129,16 @@ export function toast(message, kind = 'ok') {
 
 /* ------------------------------------------------------------------ modals */
 
-function openModal(buildBody, { title, wide = false, onClose } = {}) {
+/**
+ * A modal over the page. Clicking outside it does nothing: a stray click must
+ * never close it. Escape dismisses it, except that a `protect`ed one (every
+ * form) that has been edited asks first. Its Close and Cancel buttons are a
+ * deliberate choice, so they close straight away.
+ */
+function openModal(buildBody, { title, wide = false, onClose, protect = false } = {}) {
   const root = document.getElementById('modal-root');
   let closed = false;
+  let edited = false;
   const close = () => {
     if (closed) return;
     closed = true;
@@ -139,18 +146,34 @@ function openModal(buildBody, { title, wide = false, onClose } = {}) {
     document.removeEventListener('keydown', onKey);
     onClose?.();
   };
-  const onKey = (e) => { if (e.key === 'Escape') close(); };
+
+  const keepEditing = el('button', { class: 'ghost sm', type: 'button' }, 'Keep editing');
+  const discard = el('button', { class: 'danger sm', type: 'button', onclick: close }, 'Discard');
+  const unsaved = el('div', { class: 'unsaved-bar', hidden: true, role: 'alert' },
+    el('span', {}, 'You have unsaved changes.'), keepEditing, discard);
+  keepEditing.addEventListener('click', () => { unsaved.hidden = true; });
+
+  /** Escape: close, unless that would lose edits. */
+  const dismiss = () => {
+    if (!(protect && edited)) return close();
+    unsaved.hidden = false;
+    keepEditing.focus();
+  };
+  const onKey = (e) => { if (e.key === 'Escape') dismiss(); };
 
   const body = buildBody(close);
   const modal = el('div', { class: wide ? 'modal wide' : 'modal' },
     el('div', { class: 'modal-head' },
       el('h2', {}, title),
       el('button', { class: 'ghost sm', type: 'button', onclick: close }, 'Close')),
-    body);
-  const scrim = el('div', {
-    class: 'scrim',
-    onclick: (e) => { if (e.target === scrim) close(); },
-  }, modal);
+    body,
+    unsaved);
+  // Setting a value from code fires no event, so only real typing and picking count.
+  for (const type of ['input', 'change']) {
+    modal.addEventListener(type, (e) => { if (e.target !== keepEditing && e.target !== discard) edited = true; });
+  }
+  // No click handler: clicking outside the modal never closes it.
+  const scrim = el('div', { class: 'scrim' }, modal);
 
   clear(root).append(scrim);
   document.addEventListener('keydown', onKey);
@@ -168,7 +191,7 @@ export function confirmDialog(message, { confirmLabel = 'Delete', danger = true 
         el('div', { class: 'modal-foot' },
           el('button', { class: 'ghost', type: 'button', onclick: () => answer(false, close) }, 'Cancel'),
           el('button', { class: danger ? 'danger' : '', type: 'button', onclick: () => answer(true, close) }, confirmLabel))),
-      // Dismissing with Escape or the scrim counts as "no".
+      // Dismissing with Escape counts as "no".
       { title: 'Please confirm', onClose: () => { if (!answered) resolve(false); } }
     );
   });
@@ -223,7 +246,7 @@ export function openForm({ title, fields, values = {}, submitLabel = 'Save', onS
         el('button', { class: 'ghost', type: 'button', onclick: close }, 'Cancel'),
         save));
     return form;
-  }, { title, wide });
+  }, { title, wide, protect: true });
 }
 
 function buildField(f, values) {

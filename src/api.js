@@ -366,6 +366,10 @@ const PAYMENT_METHODS = new Set(['cash', 'card', 'check', 'venmo', 'zelle', 'gif
 function parseService(b) {
   const method = str(b.payment_method, 'card').toLowerCase();
   if (!PAYMENT_METHODS.has(method)) throw bad(`Unknown payment method "${method}"`);
+  // The payment method is how the rest was paid; a gift card has its own fields.
+  if (method === 'gift_certificate') {
+    throw bad('Apply a gift card with the Gift card field. The payment method is for whatever is left.');
+  }
   const rate = str(b.rate, 'standard').toLowerCase();
   if (rate !== 'standard' && rate !== 'package') throw bad(`rate must be 'standard' or 'package'`);
   return {

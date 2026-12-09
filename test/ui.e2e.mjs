@@ -164,6 +164,35 @@ try {
   check('client form creates a client', !!rowan && clients.length === before + 1, rowan ? `id ${rowan.id}` : '');
   check('client form closes on success', !(await modalOpen()));
 
+  /* 1b. Clicking outside a popup never closes it; Escape asks before losing typing */
+  const clickOutside = () => js(`document.querySelector('#modal-root .scrim').click()`);
+  const pressEscape = () => js(`document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' }))`);
+  const unsavedShown = () => js(`(() => { const b = document.querySelector('#modal-root .unsaved-bar'); return !!b && !b.hidden; })()`);
+  await click('New client');
+  await sleep(300);
+  await clickOutside();
+  await sleep(200);
+  check('an untouched form stays open on an outside click', await modalOpen());
+  await setField('First name', 'Unsaved');
+  await clickOutside();
+  await sleep(200);
+  const afterClick = await js(`document.querySelector('#modal-root [name="first_name"]').value`);
+  check('an edited form stays open on an outside click, typing kept, nothing asked',
+    (await modalOpen()) && !(await unsavedShown()) && afterClick === 'Unsaved', afterClick);
+  await pressEscape();
+  await sleep(200);
+  check('Escape on an edited form asks', (await modalOpen()) && (await unsavedShown()));
+  await click('Keep editing', 'document.getElementById("modal-root")');
+  await sleep(200);
+  const kept = await js(`document.querySelector('#modal-root [name="first_name"]').value`);
+  check('keep editing leaves the typing in place', (await modalOpen()) && !(await unsavedShown()) && kept === 'Unsaved', kept);
+  await pressEscape();
+  await sleep(200);
+  await click('Discard', 'document.getElementById("modal-root")');
+  await sleep(300);
+  check('discard closes it without saving',
+    !(await modalOpen()) && !(await apiGet('/clients')).some((c) => c.first_name === 'Unsaved'));
+
   /* 2. Validation surfaces inline instead of closing */
   await click('New client');
   await sleep(300);
@@ -201,9 +230,25 @@ try {
   await sleep(700);
   const autofilled = await js(`document.querySelector('#modal-root [name="price_cents"]').value`);
   check('choosing a service autofills its price', autofilled === '155.00', `got "${autofilled}"`);
+  const priceState = () => js(`(() => {
+    const input = document.querySelector('#modal-root [name="price_cents"]');
+    const label = input.closest('label');
+    return { text: label.querySelector('strong').textContent, box: !input.closest('.money-input').hidden };
+  })()`);
+  const asText = await priceState();
+  check('the price reads as text once a service sets it', asText.text === '$155.00' && !asText.box, JSON.stringify(asText));
+  await click('Edit', 'document.getElementById("modal-root")');
+  await sleep(200);
+  check('Edit turns the price into a box', (await priceState()).box);
   await setField('Gratuity', '30');
-  await setField('Gift card', String(openCard.id));
+  await setField('Gift card', openCard.code);
   await setField('Amount applied', '50');
+  await sleep(200);
+  const collected = await js(`(() => {
+    const label = [...document.querySelectorAll('#modal-root .hint')].find(h => h.textContent === 'Collected today');
+    return label.parentElement.querySelector('strong').textContent;
+  })()`);
+  check('the form shows what is left to collect today', collected === '$135.00', `got "${collected}"`);
   await click('+ Add product');
   await sleep(200);
   await js(`(() => {
@@ -239,7 +284,7 @@ try {
   await setField('Date', '2026-10-04');
   await setField('Client', String(rowan.id));
   await setField('Price charged', '40');
-  await setField('Gift card', String(openCard.id));
+  await setField('Gift card', openCard.code);
   await setField('Amount applied', '90');
   await click('Log service', 'document.getElementById("modal-root")');
   await sleep(800);
@@ -335,6 +380,44 @@ try {
   let balance = (await apiGet(`/clients/${rowan.id}`)).account_balance_cents;
   check('loading funds credits the account', balance === 50000, `${balance} cents`);
 
+  // Credit fills itself in, on a service with no package price too, and steps
+  // back to cover only what a gift card does not.
+  await goto('#/services');
+  await click('Log a service');
+  await sleep(500);
+  await setField('Client', String(rowan.id));
+  await setField('Service', String(oxygen.id));
+  await sleep(800);
+  const creditValue = () => js(`[...document.querySelectorAll('#modal-root label.field')]
+    .find(l => l.textContent.trim().startsWith('Paid from pre-paid credit')).querySelector('input').value`);
+  const autoCredit = await creditValue();
+  check('credit fills in the normal price when there is no package price', autoCredit === '155.00', `got "${autoCredit}"`);
+  await setField('Gift card', openCard.code);
+  await sleep(200);
+  const giftAmount = () => js(`[...document.querySelectorAll('#modal-root label.field')]
+    .find(l => l.textContent.trim().startsWith('Amount applied')).querySelector('input').value`);
+  const cardOnly = { gift: await giftAmount(), credit: await creditValue() };
+  check('picking a gift card keeps the credit already applied',
+    cardOnly.gift === '' && cardOnly.credit === '155.00', JSON.stringify(cardOnly));
+  await setField('Amount applied', '50');
+  await sleep(200);
+  const afterCard = await creditValue();
+  check('entering a gift card amount makes the credit cover only the rest',
+    afterCard === '105.00', `credit "${afterCard}"`);
+  await setField('Gift card', openCard.code.toLowerCase());
+  await sleep(200);
+  const giftHintText = () => js(`[...document.querySelectorAll('#modal-root label.field')]
+    .find(l => l.textContent.trim().startsWith('Gift card')).querySelector('.hint').textContent`);
+  const lowerHint = await giftHintText();
+  check('a gift card code matches whatever the case', lowerHint.includes(`left on ${openCard.code}`), lowerHint);
+  await setField('Gift card', 'NO-SUCH-CARD');
+  await click('Log service', 'document.getElementById("modal-root")');
+  await sleep(500);
+  check('an unknown gift card code is refused, not ignored',
+    /No open gift card has the code/.test(String(await modalError())) && await modalOpen(), String(await modalError()));
+  await click('Close', 'document.getElementById("modal-root")');
+  await sleep(300);
+
   // The package rate should now be offered, priced, and drawn from the balance.
   await goto('#/services');
   await click('Log a service');
@@ -348,11 +431,24 @@ try {
     return { disabled: sel.options[1].disabled, note: sel.closest('.modal-grid').textContent };
   })()`);
   check('the package rate is offered once the client has credit', offered.disabled === false);
+  const defaulted = await js(`({
+    rate: document.querySelector('#modal-root select[name="rate"]').value,
+    price: document.querySelector('#modal-root [name="price_cents"]').value,
+  })`);
+  check('a client with credit gets the package price by default',
+    defaulted.rate === 'package' && defaulted.price === '150.00', JSON.stringify(defaulted));
 
   await setField('Rate', 'package');
   await sleep(400);
   const pkgPrice = await js(`document.querySelector('#modal-root [name="price_cents"]').value`);
   check('choosing the package rate fills in the package price', pkgPrice === '150.00', `got "${pkgPrice}"`);
+  const inFull = await js(`(() => {
+    const method = document.querySelector('#modal-root select[name="payment_method"]').closest('label');
+    const note = [...document.querySelectorAll('#modal-root .hint')].find(h => h.textContent.startsWith('Paid in full'));
+    return { methodHidden: method.hidden, noteShown: !!note && !note.hidden };
+  })()`);
+  check('a visit covered by credit says paid in full and asks no method',
+    inFull.methodHidden && inFull.noteShown, JSON.stringify(inFull));
   await click('Log service', 'document.getElementById("modal-root")');
   await sleep(1000);
   check('a package-rate service saves', !(await modalOpen()), String(await modalError()));
@@ -558,14 +654,38 @@ try {
   g = await apiGet(`/gift-certificates/${cardG.id}`);
   check('deleting the sale puts the value back on the card', g.balance_cents === 5000, `balance ${g.balance_cents}`);
 
-  /* 13. The payment report adds up to the cash statement */
+  /* 13. Editing a visit leaves its price alone; a gift card is not a payment method */
+  const custom = await post('/services', {
+    service_date: '2026-10-15', client_id: rowan.id, service_type_id: oxygen.id,
+    price_cents: 9900, payment_method: 'cash', notes: `custom-${tag}`,
+  });
+  await goto('#/services');
+  await click('All');
+  await sleep(1000);
+  await clickInRow(`custom-${tag}`, 'Edit');
+  await sleep(1200);                          // long enough for the form to re-quote
+  const editing = await js(`({
+    price: document.querySelector('#modal-root [name="price_cents"]').value,
+    method: document.querySelector('#modal-root select[name="payment_method"]').value,
+  })`);
+  check('opening a visit to edit keeps its custom price', editing.price === '99.00' && editing.method === 'cash',
+    JSON.stringify(editing));
+  await click('Close', 'document.getElementById("modal-root")');
+  await sleep(300);
+  const asMethod = await post('/services', {
+    service_date: '2026-10-15', client_id: rowan.id, price_cents: 5000, payment_method: 'gift_certificate',
+  });
+  check('gift certificate is refused as a payment method', /Gift card field/.test(String(asMethod.error)), asMethod.error);
+  await js(`fetch('/api/services/${custom.id}', { method: 'DELETE' })`);
+
+  /* 14. The payment report adds up to the cash statement */
   const allBooks = await apiGet('/reports/summary');
   const allMethods = await apiGet('/reports/by-payment-method');
   const methodsNet = allMethods.methods.reduce((t, r) => t + r.net_cents, 0);
   const cashNet = allBooks.cash.cash_in_cents - allBooks.cash.account_refunds_cents - allBooks.cash.gift_refunds_cents;
   check('payment methods add up to cash in less refunds', methodsNet === cashNet, `${methodsNet} vs ${cashNet}`);
 
-  /* 14. Signing out really ends the session */
+  /* 15. Signing out really ends the session */
   if (isProtected) {
     await click('Sign out');
     await sleep(1200);

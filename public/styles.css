@@ -218,6 +218,7 @@ textarea { resize: vertical; min-height: 62px; }
 label.field.checkline { flex-direction: row; align-items: center; gap: 8px; color: var(--text-primary); font-size: 13px; }
 label.field.checkline input { width: auto; }
 .hint { color: var(--muted); font-size: 11px; }
+.pay-warning { color: var(--critical); font-size: 12px; margin-top: 4px; }
 
 button {
   cursor: pointer; border-radius: 8px; padding: 7px 13px; font-weight: 600;
@@ -268,6 +269,15 @@ button[disabled] { opacity: 0.5; cursor: not-allowed; }
   width: 100%; max-width: 620px; padding: 20px;
 }
 .modal.wide { max-width: 820px; }
+/* Stays in view at the bottom of the screen however far down a long form is scrolled. */
+.unsaved-bar {
+  position: sticky; bottom: 0; margin-top: 14px;
+  display: flex; align-items: center; justify-content: flex-end; gap: 8px;
+  padding: 10px 12px; border-radius: 10px;
+  background: var(--surface-2); border: 1px solid var(--border); border-left: 4px solid var(--warning);
+  font-size: 13px;
+}
+.unsaved-bar span { margin-right: auto; font-weight: 600; }
 .modal-head { display: flex; justify-content: space-between; align-items: center; margin-bottom: 14px; }
 .modal-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
 .modal-grid .span2 { grid-column: 1 / -1; }
@@ -316,3 +326,6 @@ button[disabled] { opacity: 0.5; cursor: not-allowed; }
 @media print {
   .sidebar, .actions, .filters { display: none !important; }
 }
+/* Card codes read in capitals as typed; the hint text stays as written. */
+.code-input { text-transform: uppercase; }
+.code-input::placeholder { text-transform: none; }

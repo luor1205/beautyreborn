@@ -115,10 +115,16 @@ how. Top them up as often as you like; the account page shows every movement and
 the running balance.
 
 **Log the visit.** When you log a service for a client who has credit, the form
-offers a *Rate* of either standard or package. Pick package and it fills in that
-service's package price and draws it from the balance — both still editable if a
-particular visit is different. The package option only appears when the client
-actually has credit and that service actually has a package price.
+fills in *Paid from pre-paid credit* with as much of the price as their credit
+covers, after any gift card. Lower or clear it to collect more on the day; the
+form shows what is left to collect and asks only how it was paid. Credit can pay
+for any service: one with no package price is simply charged its normal price.
+
+For a service that has a package price, a client with credit is charged the
+package price by default, and the credit drawn follows. Switch *Rate* back to
+*Standard price* for a visit that should not get it; that choice holds until you
+change the client or the service. Price and credit both stay editable. The package
+option only appears when the client actually has credit.
 
 **What it does to the books.** Loading funds is cash, not revenue — it's money you
 owe the client in treatments, so it sits as a liability (shown on the dashboard and
