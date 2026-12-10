@@ -331,3 +331,28 @@ button[disabled] { opacity: 0.5; cursor: not-allowed; }
 .code-input::placeholder { text-transform: none; }
 /* A hint or form note that needs a second look before saving. */
 .hint.hint-warning, .fieldset-note.note-warning { color: var(--critical); }
+
+/* ---- supplier orders ---- */
+.order-block { display: flex; flex-direction: column; gap: 6px; }
+.order-line-head, .order-line-main { display: flex; gap: 8px; align-items: flex-start; }
+.order-line-head { font-size: 12px; color: var(--muted, #667); font-weight: 600; }
+.order-line-head .grow, .order-line-main .grow { flex: 1 1 auto; min-width: 0; }
+.order-line-head .qty, .order-line-main .qty { width: 130px; flex: none; }
+.order-line-head .price, .order-line-main .price { width: 120px; flex: none; }
+.order-line-main input, .order-line-main select { width: 100%; }
+.order-line { padding: 8px 0; border-bottom: 1px solid var(--border, #e5e5ea); }
+.order-line .hint { margin-top: 3px; }
+.order-new-product { display: grid; grid-template-columns: repeat(auto-fit, minmax(130px, 1fr)); gap: 8px; margin: 8px 0 0 12px;
+  padding: 8px 10px; border-left: 3px solid var(--series-1); background: var(--surface-2, rgba(0,0,0,.03)); border-radius: 4px; }
+.order-new-product[hidden] { display: none; }
+.order-totals { display: grid; grid-template-columns: auto 140px; gap: 6px 12px; align-items: center; justify-content: end; margin-top: 10px; }
+.order-totals > span { text-align: right; }
+.order-totals > strong { text-align: right; padding-right: 4px; }
+.order-photos { display: flex; gap: 10px; flex-wrap: wrap; margin: 4px 0; }
+.order-photo { display: flex; flex-direction: column; align-items: center; gap: 4px; }
+.order-photo img, .order-photo-file { width: 96px; height: 96px; object-fit: cover; border-radius: 6px; border: 1px solid var(--border, #e5e5ea); }
+.order-photo-file { display: flex; align-items: center; justify-content: center; font-weight: 600; color: var(--muted, #667); }
+@media (max-width: 640px) {
+  .order-line-head .qty, .order-line-main .qty { width: 80px; }
+  .order-line-head .price, .order-line-main .price { width: 96px; }
+}

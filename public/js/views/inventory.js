@@ -3,6 +3,7 @@ import {
   reload, titleCase, todayISO, rangeControl, query, sum, button, pill, clientName, paymentOptions, expiredNote,
   plural, packName, packLabel, stockText,
 } from '../core.js';
+import { orderForm, ordersCard } from './orders.js';
 
 const cap = (s) => s.charAt(0).toUpperCase() + s.slice(1);
 /** Cost of one usage unit (one ml, one piece). */
@@ -258,7 +259,9 @@ export async function render() {
           key: 'actions', label: '',
           render: (t) => (t.service_log_id
             ? el('span', { class: 'hint' }, 'edit on the service')
-            : button('Delete', async () => {
+            : t.purchase_order_id
+              ? button('Open order', () => orderForm(t.purchase_order_id), 'link')
+              : button('Delete', async () => {
                 if (!(await confirmDialog('Delete this stock movement? The on-hand count will change.'))) return;
                 await api(`/inventory-tx/${t.id}`, { method: 'DELETE' });
                 toast('Movement deleted');
@@ -274,7 +277,8 @@ export async function render() {
 
   return el('div', {},
     pageHead('Inventory', `${products.filter((p) => p.active).length} active products`,
-      button('New product', () => productForm())),
+      button('New product', () => productForm(), 'ghost'),
+      button('Receive an order', () => orderForm())),
     el('div', { class: 'tiles' },
       tile({ label: 'Value at cost', value: money(value), hero: true, foot: 'What the shelves are worth' }),
       tile({ label: 'Value at retail', value: money(retailValue) }),
@@ -283,6 +287,7 @@ export async function render() {
     card(null,
       el('div', { class: 'filters' }, el('label', { class: 'field grow' }, 'Search products', search)),
       productBody),
+    ordersCard(),
     card('Stock movements',
       el('div', { class: 'filters' },
         range.node,

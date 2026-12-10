@@ -2,6 +2,7 @@ import {
   api, el, card, pageHead, tile, money, prettyDate, dataTable, openForm, confirmDialog, toast,
   reload, todayISO, rangeControl, query, sum, button, EXPENSE_CATEGORIES,
 } from '../core.js';
+import { orderForm } from './orders.js';
 
 function expenseForm(existing) {
   openForm({
@@ -17,7 +18,7 @@ function expenseForm(existing) {
       },
       { name: 'vendor', label: 'Paid to', type: 'text', span: 1 },
       { name: 'note', label: 'Note', type: 'textarea', rows: 2 },
-      { type: 'note', label: 'Product purchases belong in Inventory → Receive stock, so they land in cost of goods rather than here.' },
+      { type: 'note', label: 'Product purchases belong in Inventory → Receive an order, so they land in cost of goods rather than here. Supplies on the same receipt can go on the order too.' },
     ],
     onSubmit: async (data) => {
       await api(existing ? `/expenses/${existing.id}` : '/expenses', {
@@ -68,14 +69,15 @@ export async function render() {
         { key: 'note', label: 'Note', cls: 'wrap' },
         {
           key: 'actions', label: '',
-          render: (r) => el('span', { style: 'display:flex;gap:4px' },
+          // An expense from a supplier order changes with the order.
+          render: (r) => (r.purchase_order_id ? button('Open order', () => orderForm(r.purchase_order_id), 'link') : el('span', { style: 'display:flex;gap:4px' },
             button('Edit', () => expenseForm(r), 'link'),
             button('Delete', async () => {
               if (!(await confirmDialog('Delete this expense?'))) return;
               await api(`/expenses/${r.id}`, { method: 'DELETE' });
               toast('Expense deleted');
               reload();
-            }, 'link')),
+            }, 'link'))),
         },
       ],
       rows,

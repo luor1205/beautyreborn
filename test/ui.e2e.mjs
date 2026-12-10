@@ -617,7 +617,7 @@ try {
   const saleRedemption = (await apiGet(`/gift-certificates/${cardG.id}/redemptions`))[0];
   check('a sale paid with a gift card takes it off the card', g.balance_cents === 3500, `balance ${g.balance_cents}`);
   check('the redemption is linked to the sale', !!saleRedemption?.inventory_tx_id, `inventory_tx_id ${saleRedemption?.inventory_tx_id}`);
-  await click('All');
+  await click('All', `[...document.querySelectorAll('.card')].find(c => c.querySelector('h2')?.textContent === 'Stock movements')`);
   await sleep(700);
   const paidByCell = await js(`(() => {
     const row = [...document.querySelectorAll('tr')].find((r) => r.textContent.includes(${JSON.stringify(product.name)})
@@ -804,6 +804,107 @@ try {
   check('a pack size for a product already counted in ml keeps its stock and cost per ml',
     jar.qty_on_hand === 1000 && jar.pack_cost_cents === 8000 && jar.reorder_level === 0.4,
     `${jar.qty_on_hand} ml, ${jar.pack_cost_cents} per jar, reorder ${jar.reorder_level}`);
+
+  /* 13f. A whole supplier order entered at once, tax and shipping spread over it */
+  await goto('#/inventory');
+  const creamBefore = await stockOf(cream.id);
+  await click('Receive an order');
+  await sleep(900);
+  const fillLine = (i, values) => js(`(() => {
+    const line = document.querySelectorAll('#modal-root .order-line')[${i}];
+    const inputs = [...line.querySelector('.order-line-main').querySelectorAll('input, select')];
+    ${JSON.stringify(values)}.forEach((v, k) => { if (v === null) return; inputs[k].value = v;
+      inputs[k].dispatchEvent(new Event('input', { bubbles: true })); inputs[k].dispatchEvent(new Event('change', { bubbles: true })); });
+    return line.textContent;
+  })()`);
+  const setTotals = (discount, tax, shipping, total) => js(`(() => {
+    const inputs = [...document.querySelectorAll('#modal-root .order-totals input')];
+    [${JSON.stringify(discount)}, ${JSON.stringify(tax)}, ${JSON.stringify(shipping)}, ${JSON.stringify(total)}].forEach((v, k) => {
+      inputs[k].value = v; inputs[k].dispatchEvent(new Event('input', { bubbles: true })); });
+    return document.querySelector('#modal-root .order-block > .hint:last-child').textContent;
+  })()`);
+  await setField('Supplier', `Supplier ${tag}`);
+  await setField('Order or receipt #', `PO-${tag}`);
+  await fillLine(0, [`Pack Cream ${tag}`, '2', '100.00']);
+  await click('+ Product line');
+  await fillLine(1, [`Order Serum ${tag}`, '3', '60.00']);
+  const newBoxShown = await js(`!document.querySelectorAll('#modal-root .order-new-product')[1].hidden
+    && document.querySelectorAll('#modal-root .order-new-product')[0].hidden`);
+  check('an order line for a name not in the list asks how the new product comes', newBoxShown);
+  // Only the new product's box is showing; the hidden one on the cream line has the same labels.
+  await js(`(() => {
+    const box = [...document.querySelectorAll('#modal-root .order-new-product')].find(b => !b.hidden);
+    const set = (label, v) => { const i = [...box.querySelectorAll('label.field')].find(l => l.textContent.startsWith(label)).querySelector('input');
+      i.value = v; i.dispatchEvent(new Event('input', { bubbles: true })); };
+    set('Bought as', 'bottle'); set('Amount in each', '30'); set('Used in', 'ml');
+  })()`);
+  await click('+ Line not for stock');
+  await fillLine(2, ['Cotton pads', null, '40.00']);
+  let hint = await setTotals('', '24.00', '16.00', '200.00');
+  check('the form flags a receipt total the lines do not reach', /Off by \$40\.00/.test(hint), hint);
+  hint = await setTotals('', '24.00', '16.00', '240.00');
+  check('the form confirms when the lines match the receipt', /Matches/.test(hint), hint);
+  const lineInfo = await js(`document.querySelectorAll('#modal-root .order-line .hint')[0].textContent`);
+  // $40 of tax and shipping over $200 of lines: the cream's $100 carries $20, so $60 a bottle.
+  check('each line shows its cost with tax and shipping', lineInfo.includes('$60.00 each'), lineInfo);
+  await click('Receive order', 'document.getElementById("modal-root")');
+  await sleep(1200);
+  check('a matching order saves', !(await modalOpen()), (await modalError()) || '');
+
+  const orders = await apiGet('/orders?from=2000-01-01&to=2100-01-01');
+  const order = orders.find((o) => o.reference === `PO-${tag}`);
+  const detail = order ? await apiGet(`/orders/${order.id}`) : { lines: [] };
+  check('the order is listed with its total and lines', order?.total_cents === 24000 && order?.line_count === 3,
+    JSON.stringify(order || {}).slice(0, 120));
+  check('tax and shipping are spread so the lines add up to the receipt exactly',
+    detail.lines.reduce((t, l) => t + l.landed_cents, 0) === 24000 && detail.lines[0].landed_cents === 12000,
+    detail.lines.map((l) => l.landed_cents).join(' + '));
+  const creamAfter = await stockOf(cream.id);
+  check('received stock arrives in usage units', creamAfter.qty_on_hand - creamBefore.qty_on_hand === 1000,
+    `${creamBefore.qty_on_hand} → ${creamAfter.qty_on_hand}`);
+  const serum = (await apiGet('/products')).find((p) => p.name === `Order Serum ${tag}`);
+  check('a new product on the order is created with its pack and landed cost',
+    serum?.pack_size === 30 && serum?.unit === 'ml' && serum?.qty_on_hand === 90 && serum?.pack_cost_cents === 2400
+      && serum?.supplier === `Supplier ${tag}`,
+    JSON.stringify(serum || {}).slice(0, 160));
+  const expenses = await apiGet('/expenses');
+  const pads = expenses.find((e) => e.purchase_order_id === order?.id);
+  check('a line not for stock becomes an expense with its share', pads?.amount_cents === 4800 && pads?.category === 'Supplies',
+    JSON.stringify(pads || {}));
+  const ledger = await apiGet(`/inventory-tx?product_id=${cream.id}&from=2000-01-01&to=2100-01-01`);
+  const delivery = (Array.isArray(ledger) ? ledger : ledger.rows || []).find((t) => t.purchase_order_id === order?.id);
+  const delRes = delivery ? await js(`fetch('/api/inventory-tx/${delivery.id}', { method: 'DELETE' }).then(r => r.json())`) : {};
+  check('a delivery from an order cannot be deleted on its own', /supplier order/.test(String(delRes.error)), delRes.error || 'deleted');
+  const expRes = pads ? await js(`fetch('/api/expenses/${pads.id}', { method: 'DELETE' }).then(r => r.json())`) : {};
+  check('an expense from an order cannot be deleted on its own', /supplier order/.test(String(expRes.error)), expRes.error || 'deleted');
+  const wrong = await post('/orders', { order_date: '2026-10-16', payment_method: 'card', total_cents: 5000,
+    lines: [{ kind: 'expense', description: 'x', line_cents: 4000 }] });
+  check('the server refuses an order that does not add up', /receipt total/.test(String(wrong.error)), wrong.error || 'saved');
+
+  // A photo, then an edit: one cream instead of two. Stock moves by the difference, not twice.
+  const photo = await js(`fetch('/api/receipt-photos', { method: 'POST', headers: { 'Content-Type': 'image/png' },
+    body: Uint8Array.from(atob('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII='), c => c.charCodeAt(0)) }).then(r => r.json())`);
+  const body = { ...detail, photo_ids: [photo.id],
+    lines: detail.lines.map((l, i) => (l.kind === 'expense' ? l : { ...l, packs: i === 0 ? 1 : l.packs })) };
+  body.lines[0].line_cents = 5000;
+  body.total_cents = 15000 + 4000; // $50 + $60 + $40 of lines, plus $40 tax and shipping
+  const edited = await js(`fetch('/api/orders/${order?.id}', { method: 'PUT', headers: { 'Content-Type': 'application/json' },
+    body: ${JSON.stringify(JSON.stringify(body))} }).then(r => r.json())`);
+  const creamEdited = await stockOf(cream.id);
+  check('editing an order moves stock by the difference', !edited.error && creamEdited.qty_on_hand - creamBefore.qty_on_hand === 500,
+    edited.error || `${creamBefore.qty_on_hand} → ${creamEdited.qty_on_hand}`);
+  check('a receipt photo is kept with the order', edited.photos?.length === 1
+    && (await js(`fetch('/api/receipt-photos/${photo.id}').then(r => r.status)`)) === 200);
+  await js(`fetch('/api/orders/${order?.id}', { method: 'DELETE' }).then(r => r.json())`);
+  const creamGone = await stockOf(cream.id);
+  const serumGone = await stockOf(serum?.id);
+  check('deleting an order takes its stock, expenses and photos back out',
+    creamGone.qty_on_hand === creamBefore.qty_on_hand && creamGone.pack_cost_cents === creamBefore.pack_cost_cents
+      && serumGone.qty_on_hand === 0 && !(await apiGet('/expenses')).some((e) => e.purchase_order_id === order?.id)
+      && (await js(`fetch('/api/receipt-photos/${photo.id}').then(r => r.status)`)) === 404,
+    `${creamGone.qty_on_hand} ml at ${creamGone.pack_cost_cents}, was ${creamBefore.qty_on_hand} at ${creamBefore.pack_cost_cents}; `
+      + `serum ${serumGone?.qty_on_hand}; photo ${await js(`fetch('/api/receipt-photos/${photo.id}').then(r => r.status)`)}; `
+      + `expenses ${(await apiGet('/expenses')).filter((e) => e.purchase_order_id === order?.id).length}`);
 
   /* 14. The payment report adds up to the cash statement */
   const allBooks = await apiGet('/reports/summary');

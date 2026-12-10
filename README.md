@@ -43,6 +43,14 @@ real records. To start over for real, delete the `data/` folder.
    pieces, and stock reads as full packs plus the open one: "2 bottles + 380 ml".
    *Count* takes a shelf count the same way. Each delivery updates the cost to
    the average of what you have paid.
+   When a delivery arrives, use **Inventory → Receive an order** to enter the
+   whole receipt at once: one line per product (type a new name to add the
+   product there and then), lines not for stock such as spatulas become
+   expenses, and discount, tax and shipping are spread over the lines by price,
+   so every product's cost includes its share. The form checks the lines
+   against the receipt total, and you can attach photos or a PDF of the
+   receipt. Editing or deleting the order later updates the stock, costs and
+   expenses to match.
 3. **Clients → New client** — or add them as you go.
 
 If you sell packages, set a *package price* on each service in step 1 — that's the
@@ -56,6 +64,7 @@ rate a pre-paid client is charged. See
 | **Dashboard** | Month-to-date revenue and net income, what was collected today, what needs reordering, gift cards expiring soon, clients you have not seen in 90 days |
 | **Clients** | Contact details, skin type, allergies, notes, plus each client's full visit history, pre-paid balance, gift cards and retail purchases |
 | **Services** | Every treatment: date, client, service, rate, price, gratuity, payment method, gift card or pre-paid credit applied, product consumed, notes |
+| **Supplier orders** | Each receipt as entered, with its lines, discount, tax, shipping, total and photos (on the Inventory page) |
 | **Inventory** | Products bought in packs and used in ml or pieces, with live stock on hand as full packs plus the open one, and the full movement ledger behind it (received, sold, used, counted, written off) |
 | **Gift cards** | Issue, track, redeem, void. Shows the balance on every card and the total you still owe |
 | **Pre-paid accounts** | Load funds onto a client's account, spend them at your package rate, refund what's left. Lives on each client's page |
@@ -147,7 +156,8 @@ editing or deleting that visit.
 
 ## Your data
 
-Everything is in `data/beautyreborn.db`. Nothing is sent anywhere.
+Everything is in `data/beautyreborn.db`, plus any receipt photos in `data/receipts/`.
+Nothing is sent anywhere.
 
 ```bash
 npm run backup     # timestamped copy into data/backups/
@@ -155,7 +165,8 @@ npm run backup     # timestamped copy into data/backups/
 
 That uses SQLite's online backup, so it is safe to run while the app is open. Copy
 `data/backups/` somewhere off this machine from time to time — an external drive or
-a cloud folder. A single file is the whole business record.
+a cloud folder. That one file is the whole business record; copy `data/receipts/`
+too if you want the receipt photos.
 
 CSV exports for clients, services, products, stock movements, gift cards and
 expenses are on the Accounting and Setup pages, for a spreadsheet or an accountant.
@@ -237,7 +248,7 @@ hard reload or cache clearing is ever needed.
 
 The TrueNAS way is best here: set a **periodic snapshot task** plus a **replication
 task** on `apps/beautyreborn`, and ZFS handles versioned, off-box copies of the
-database for you. Snapshots are atomic, so they are safe to take while the app is
+database and receipt photos for you. Snapshots are atomic, so they are safe to take while the app is
 running.
 
 The app's own `npm run backup` still works inside the container if you want a plain

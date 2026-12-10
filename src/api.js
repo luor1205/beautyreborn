@@ -1,5 +1,8 @@
 import express from 'express';
-import db from './db.js';
+import { randomBytes } from 'node:crypto';
+import { mkdirSync, rmSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import db, { dataDir } from './db.js';
 
 export const api = express.Router();
 
@@ -573,6 +576,27 @@ api.delete('/services/:id', h((req) => {
 /** Cost of one usage unit (one ml, one piece) at the product's average cost. */
 const costPerUnit = (product) => product.pack_cost_cents / (product.pack_size || 1);
 
+/**
+ * Re-averages a product's cost after stock arrives (units > 0) or a delivery is
+ * undone (units < 0), so later use and sales are costed at what stock cost.
+ * Call it after the movement is written or deleted. Stock on hand before the
+ * change is valued at the current average; if nothing is left to average over,
+ * the cost stays as it is.
+ */
+function reaverage(productId, units, unitCostCents) {
+  const p = db.prepare(`SELECT * FROM product_stock WHERE id = ?`).get(productId);
+  if (!p) return;
+  const before = Math.max(p.qty_on_hand - units, 0);
+  const after = before + units;
+  if (after <= 0) return;
+  const average = (before * costPerUnit(p) + units * unitCostCents) / after;
+  if (!(average >= 0)) return;
+  // Kept to a hundredth of a cent rather than whole cents, so taking a delivery
+  // back out (deleting or editing an order) returns the cost to what it was.
+  db.prepare(`UPDATE products SET pack_cost_cents = ? WHERE id = ?`)
+    .run(Math.round(average * (p.pack_size || 1) * 100) / 100, productId);
+}
+
 crud('/products', {
   table: 'products',
   listSql: `SELECT * FROM product_stock`,
@@ -727,13 +751,7 @@ api.post('/inventory-tx', h((req, res) => {
       )
       .run(txDate, productId, stored, qty, unitCost, unitPrice, nullableId(b.client_id), method, note);
 
-    // Receiving updates the product's cost to the average of what is on hand and
-    // what just arrived, so later use and sales are costed at what stock cost.
-    if (type === 'purchase') {
-      const before = Math.max(onHand, 0);
-      const average = (before * costPerUnit(product) + qty * unitCost) / (before + qty);
-      db.prepare(`UPDATE products SET pack_cost_cents = ? WHERE id = ?`).run(Math.round(average * size), productId);
-    }
+    if (type === 'purchase') reaverage(productId, qty, unitCost);
 
     // A sale paid partly or wholly with a gift card: the redemption is tied to
     // the sale, so retail cash only counts what the client paid that day.
@@ -763,14 +781,20 @@ api.delete('/inventory-tx/:id', h((req) => {
   return db.transaction(() => {
     // Product used on a visit belongs to that visit: deleting it here would put
     // the stock back and drop the visit's product cost while the visit stays.
-    const tx = db.prepare(`SELECT service_log_id FROM inventory_tx WHERE id = ?`).get(id);
+    const tx = db.prepare(`SELECT * FROM inventory_tx WHERE id = ?`).get(id);
     if (tx?.service_log_id) {
       throw bad('This product was used in a logged service. Edit or delete the visit to change it.');
+    }
+    // Likewise a delivery that came in on an order: the order holds its share of
+    // tax and shipping, and the receipt total.
+    if (tx?.purchase_order_id) {
+      throw bad('This delivery is part of a supplier order. Edit or delete the order to change it.');
     }
     // Gift card value that paid for this sale goes back on the card.
     db.prepare(`DELETE FROM gift_redemptions WHERE inventory_tx_id = ?`).run(id);
     const info = db.prepare(`DELETE FROM inventory_tx WHERE id = ?`).run(id);
     if (info.changes === 0) throw new HttpError(404, 'Not found');
+    if (tx.tx_type === 'purchase') reaverage(tx.product_id, -tx.qty, tx.unit_cost_cents);
     return { deleted: true };
   })();
 }));
@@ -933,9 +957,12 @@ api.delete('/gift-redemptions/:id', h((req) => {
 
 /* ----------------------------------------------------------------- expenses */
 
+const FROM_ORDER = 'This expense is a line on a supplier order. Edit or delete the order to change it.';
+
 crud('/expenses', {
   table: 'expenses',
   orderBy: 'expense_date DESC, id DESC',
+  skipDelete: true,
   parse: (b) => ({
     expense_date: date(b.expense_date, { required: true, field: 'expense_date' }),
     category: str(b.category, 'Other'),
@@ -943,7 +970,276 @@ crud('/expenses', {
     amount_cents: cents(b.amount_cents, 'Amount'),
     note: str(b.note),
   }),
+  beforeUpdate: (id) => {
+    if (db.prepare(`SELECT purchase_order_id FROM expenses WHERE id = ?`).get(id)?.purchase_order_id) throw bad(FROM_ORDER);
+  },
 });
+
+api.delete('/expenses/:id', h((req) => {
+  const id = int(req.params.id);
+  const row = db.prepare(`SELECT purchase_order_id FROM expenses WHERE id = ?`).get(id);
+  if (!row) throw new HttpError(404, 'Not found');
+  if (row.purchase_order_id) throw bad(FROM_ORDER);
+  db.prepare(`DELETE FROM expenses WHERE id = ?`).run(id);
+  return { deleted: true };
+}));
+/* ---------------------------------------------------------- supplier orders */
+
+/**
+ * Spreads `extra` (tax + shipping − discount) over the lines in proportion to
+ * their receipt price, to the cent: the shares always add up to `extra`
+ * exactly, the leftover cents going to the lines that rounded down the most.
+ * With every line at $0, it is shared equally. Returns each line's landed cost.
+ */
+function allocate(lineCents, extra) {
+  const base = lineCents.reduce((t, c) => t + c, 0);
+  const raw = lineCents.map((c) => (base > 0 ? (c / base) * extra : extra / lineCents.length));
+  const share = raw.map(Math.floor);
+  let left = extra - share.reduce((t, c) => t + c, 0);
+  const byRemainder = raw.map((r, i) => [r - share[i], i]).sort((a, b) => b[0] - a[0]);
+  for (const [, i] of byRemainder) {
+    if (left <= 0) break;
+    share[i] += 1;
+    left -= 1;
+  }
+  return lineCents.map((c, i) => c + share[i]);
+}
+
+const EXPENSE_LINE_CATEGORY = 'Supplies';
+
+/** Turns an order request into a checked order and its lines. Products are not created here. */
+function parseOrder(b) {
+  const order = {
+    order_date: date(b.order_date, { required: true, field: 'Date' }),
+    supplier: str(b.supplier),
+    reference: str(b.reference),
+    discount_cents: cents(b.discount_cents, 'Discount'),
+    tax_cents: cents(b.tax_cents, 'Tax'),
+    shipping_cents: cents(b.shipping_cents, 'Shipping'),
+    payment_method: moneyMethod(b.payment_method, 'an order'),
+    note: str(b.note),
+  };
+  const lines = (Array.isArray(b.lines) ? b.lines : []).map((l, i) => {
+    const n = i + 1;
+    const lineCents = cents(l.line_cents, `Line ${n}'s price`);
+    if (l.kind === 'expense') {
+      const description = str(l.description);
+      if (!description) throw bad(`Line ${n}: say what it is`);
+      return { kind: 'expense', description, category: str(l.category, EXPENSE_LINE_CATEGORY), line_cents: lineCents };
+    }
+    const packs = num(l.packs);
+    if (!(packs > 0)) throw bad(`Line ${n}: enter how many arrived`);
+    const productId = nullableId(l.product_id);
+    let newProduct = null;
+    if (!productId) {
+      const np = l.new_product || {};
+      const name = str(np.name);
+      if (!name) throw bad(`Line ${n}: choose a product, or name the new one`);
+      const packSize = num(np.pack_size, 1);
+      if (!(packSize > 0)) throw bad(`Line ${n}: the amount in each must be more than zero`);
+      newProduct = {
+        name,
+        category: str(np.category),
+        unit: str(np.unit) || 'each',
+        pack_name: str(np.pack_name) || (packSize === 1 ? '' : 'pack'),
+        pack_size: packSize,
+        pack_price_cents: cents(np.pack_price_cents, `Line ${n}'s retail price`),
+      };
+    }
+    return { kind: 'stock', product_id: productId, new_product: newProduct, packs, line_cents: lineCents };
+  });
+  if (!lines.length) throw bad('Add at least one line from the receipt');
+
+  const subtotal = lines.reduce((t, l) => t + l.line_cents, 0);
+  const computed = subtotal - order.discount_cents + order.tax_cents + order.shipping_cents;
+  if (computed < 0) throw bad('The discount is more than the order is worth');
+  const stated = b.total_cents === '' || b.total_cents === undefined || b.total_cents === null
+    ? computed : cents(b.total_cents, 'Receipt total');
+  if (stated !== computed) {
+    throw bad(`The lines, tax and shipping come to $${(computed / 100).toFixed(2)}, but the receipt total is `
+      + `$${(stated / 100).toFixed(2)}. Check the lines, or correct the total.`);
+  }
+  order.total_cents = computed;
+  return { order, lines, photoIds: (Array.isArray(b.photo_ids) ? b.photo_ids : []).map(int) };
+}
+
+/** Takes an order's deliveries and expenses back out, re-averaging each product's cost. */
+function undoOrderEffects(orderId) {
+  const deliveries = db.prepare(`SELECT * FROM inventory_tx WHERE purchase_order_id = ?`).all(orderId);
+  db.prepare(`DELETE FROM inventory_tx WHERE purchase_order_id = ?`).run(orderId);
+  for (const t of deliveries) reaverage(t.product_id, -t.qty, t.unit_cost_cents);
+  db.prepare(`DELETE FROM expenses WHERE purchase_order_id = ?`).run(orderId);
+  db.prepare(`DELETE FROM purchase_order_lines WHERE order_id = ?`).run(orderId);
+}
+
+/** Writes an order's lines, deliveries and expenses. The order row must exist. */
+function writeOrderEffects(orderId, { order, lines, photoIds }) {
+  const landed = allocate(lines.map((l) => l.line_cents), order.tax_cents + order.shipping_cents - order.discount_cents);
+  const label = `Order${order.reference ? ` ${order.reference}` : ''}${order.supplier ? ` from ${order.supplier}` : ''}`;
+  lines.forEach((l, i) => {
+    let productId = l.product_id;
+    if (l.kind === 'stock' && !productId) {
+      const np = l.new_product;
+      productId = db.prepare(
+        `INSERT INTO products (name, category, unit, pack_name, pack_size, pack_price_cents, supplier)
+         VALUES (?, ?, ?, ?, ?, ?, ?)`
+      ).run(np.name, np.category, np.unit, np.pack_name, np.pack_size, np.pack_price_cents, order.supplier).lastInsertRowid;
+    }
+    db.prepare(
+      `INSERT INTO purchase_order_lines (order_id, line_no, kind, product_id, packs, description, category, line_cents)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
+    ).run(orderId, i + 1, l.kind, l.kind === 'stock' ? productId : null, l.kind === 'stock' ? l.packs : 0,
+      l.description || '', l.category || '', l.line_cents);
+
+    if (l.kind === 'expense') {
+      db.prepare(
+        `INSERT INTO expenses (expense_date, category, vendor, amount_cents, note, purchase_order_id)
+         VALUES (?, ?, ?, ?, ?, ?)`
+      ).run(order.order_date, l.category, order.supplier, landed[i], `${l.description} (${label})`, orderId);
+      return;
+    }
+    const product = db.prepare(`SELECT * FROM products WHERE id = ?`).get(productId);
+    if (!product) throw bad(`Line ${i + 1}: that product no longer exists`);
+    const units = l.packs * (product.pack_size || 1);
+    const unitCost = landed[i] / units;
+    db.prepare(
+      `INSERT INTO inventory_tx (tx_date, product_id, tx_type, qty, unit_cost_cents, note, purchase_order_id)
+       VALUES (?, ?, 'purchase', ?, ?, ?, ?)`
+    ).run(order.order_date, productId, units, unitCost, label, orderId);
+    reaverage(productId, units, unitCost);
+  });
+
+  // Photos listed are this order's; any it had before and no longer lists go.
+  const keep = new Set(photoIds);
+  for (const p of db.prepare(`SELECT * FROM receipt_photos WHERE order_id = ?`).all(orderId)) {
+    if (!keep.has(p.id)) removePhoto(p);
+  }
+  for (const id of keep) {
+    db.prepare(`UPDATE receipt_photos SET order_id = ? WHERE id = ? AND (order_id IS NULL OR order_id = ?)`)
+      .run(orderId, id, orderId);
+  }
+}
+
+const ORDER_LIST = `
+  SELECT o.*,
+         (SELECT COUNT(*) FROM purchase_order_lines l WHERE l.order_id = o.id) AS line_count,
+         (SELECT COUNT(*) FROM receipt_photos r WHERE r.order_id = o.id)     AS photo_count
+  FROM purchase_orders o`;
+
+/** An order with its lines (each with its landed cost) and photos, as the form needs it. */
+function orderDetail(id) {
+  const order = db.prepare(`SELECT * FROM (${ORDER_LIST}) WHERE id = ?`).get(id);
+  if (!order) throw new HttpError(404, 'Order not found');
+  order.lines = db.prepare(
+    `SELECT l.*, p.name AS product_name, p.unit, p.pack_name, p.pack_size
+     FROM purchase_order_lines l LEFT JOIN products p ON p.id = l.product_id
+     WHERE l.order_id = ? ORDER BY l.line_no`
+  ).all(id);
+  const landed = allocate(order.lines.map((l) => l.line_cents), order.tax_cents + order.shipping_cents - order.discount_cents);
+  order.lines.forEach((l, i) => { l.landed_cents = landed[i]; });
+  order.photos = db.prepare(`SELECT id, mime, bytes FROM receipt_photos WHERE order_id = ? ORDER BY id`).all(id);
+  return order;
+}
+
+api.get('/orders', h((req) => {
+  const { from, to } = range(req.query);
+  return db.prepare(`SELECT * FROM (${ORDER_LIST}) WHERE order_date BETWEEN ? AND ? ORDER BY order_date DESC, id DESC`)
+    .all(from, to);
+}));
+
+api.get('/orders/:id', h((req) => orderDetail(int(req.params.id))));
+
+api.post('/orders', h((req, res) => {
+  const parsed = parseOrder(req.body || {});
+  const id = db.transaction(() => {
+    const o = parsed.order;
+    const orderId = db.prepare(
+      `INSERT INTO purchase_orders (order_date, supplier, reference, discount_cents, tax_cents, shipping_cents, total_cents, payment_method, note)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
+    ).run(o.order_date, o.supplier, o.reference, o.discount_cents, o.tax_cents, o.shipping_cents, o.total_cents,
+      o.payment_method, o.note).lastInsertRowid;
+    writeOrderEffects(orderId, parsed);
+    return orderId;
+  })();
+  res.status(201).json(orderDetail(id));
+}));
+
+api.put('/orders/:id', h((req) => {
+  const id = int(req.params.id);
+  const parsed = parseOrder(req.body || {});
+  db.transaction(() => {
+    const o = parsed.order;
+    const info = db.prepare(
+      `UPDATE purchase_orders SET order_date = ?, supplier = ?, reference = ?, discount_cents = ?, tax_cents = ?,
+         shipping_cents = ?, total_cents = ?, payment_method = ?, note = ? WHERE id = ?`
+    ).run(o.order_date, o.supplier, o.reference, o.discount_cents, o.tax_cents, o.shipping_cents, o.total_cents,
+      o.payment_method, o.note, id);
+    if (info.changes === 0) throw new HttpError(404, 'Order not found');
+    undoOrderEffects(id);
+    writeOrderEffects(id, parsed);
+  })();
+  return orderDetail(id);
+}));
+
+api.delete('/orders/:id', h((req) => {
+  const id = int(req.params.id);
+  db.transaction(() => {
+    if (!db.prepare(`SELECT 1 FROM purchase_orders WHERE id = ?`).get(id)) throw new HttpError(404, 'Order not found');
+    undoOrderEffects(id);
+    for (const p of db.prepare(`SELECT * FROM receipt_photos WHERE order_id = ?`).all(id)) removePhoto(p);
+    db.prepare(`DELETE FROM purchase_orders WHERE id = ?`).run(id);
+  })();
+  return { deleted: true };
+}));
+
+/* ----------------------------------------------------------- receipt photos */
+
+const receiptsDir = join(dataDir, 'receipts');
+mkdirSync(receiptsDir, { recursive: true });
+const PHOTO_TYPES = {
+  'image/jpeg': 'jpg', 'image/png': 'png', 'image/webp': 'webp', 'image/gif': 'gif',
+  'image/heic': 'heic', 'image/heif': 'heif', 'application/pdf': 'pdf',
+};
+
+function removePhoto(photo) {
+  db.prepare(`DELETE FROM receipt_photos WHERE id = ?`).run(photo.id);
+  rmSync(join(receiptsDir, photo.filename), { force: true });
+}
+
+// A photo uploaded for an order that was never saved is cleared after a day.
+for (const p of db.prepare(
+  `SELECT * FROM receipt_photos WHERE order_id IS NULL AND uploaded_at < datetime('now', '-1 day')`
+).all()) removePhoto(p);
+
+/** Upload one photo or PDF as the raw request body. It joins an order when the order is saved. */
+api.post('/receipt-photos', express.raw({ type: Object.keys(PHOTO_TYPES), limit: '20mb' }), h((req, res) => {
+  const mime = String(req.headers['content-type'] || '').split(';')[0].trim().toLowerCase();
+  const ext = PHOTO_TYPES[mime];
+  if (!ext) throw bad('Upload a photo (JPEG, PNG, WebP, HEIC) or a PDF');
+  if (!Buffer.isBuffer(req.body) || !req.body.length) throw bad('The file is empty');
+  const filename = `${Date.now().toString(36)}-${randomBytes(6).toString('hex')}.${ext}`;
+  writeFileSync(join(receiptsDir, filename), req.body);
+  const id = db.prepare(`INSERT INTO receipt_photos (filename, mime, bytes) VALUES (?, ?, ?)`)
+    .run(filename, mime, req.body.length).lastInsertRowid;
+  res.status(201).json({ id, mime, bytes: req.body.length });
+}));
+
+api.get('/receipt-photos/:id', (req, res, next) => {
+  const photo = db.prepare(`SELECT * FROM receipt_photos WHERE id = ?`).get(int(req.params.id));
+  if (!photo) return next(new HttpError(404, 'Photo not found'));
+  res.type(photo.mime).set('Cache-Control', 'private, no-cache')
+    .sendFile(join(receiptsDir, photo.filename), (err) => err && next(new HttpError(404, 'Photo file is missing')));
+});
+
+/** Only a photo not yet part of a saved order; an order's photos change by saving the order. */
+api.delete('/receipt-photos/:id', h((req) => {
+  const photo = db.prepare(`SELECT * FROM receipt_photos WHERE id = ?`).get(int(req.params.id));
+  if (!photo) throw new HttpError(404, 'Photo not found');
+  if (photo.order_id) throw bad('Remove it from the order and save the order instead');
+  removePhoto(photo);
+  return { deleted: true };
+}));
+
 
 /* ------------------------------------------------------------------ reports */
 

@@ -178,6 +178,52 @@ CREATE TABLE IF NOT EXISTS expenses (
 );
 CREATE INDEX IF NOT EXISTS idx_expenses_date ON expenses(expense_date);
 
+/* A supplier order or receipt, entered as one. Its stock lines become 'purchase'
+   movements and its other lines become expenses, each tagged with the order's
+   id and carrying its share of tax and shipping (less any discount), so the
+   books see exactly the receipt total. Those rows are rewritten whenever the
+   order is saved; the lines below are what the order form edits. */
+CREATE TABLE IF NOT EXISTS purchase_orders (
+  id             INTEGER PRIMARY KEY,
+  order_date     TEXT NOT NULL,
+  supplier       TEXT NOT NULL DEFAULT '',
+  reference      TEXT NOT NULL DEFAULT '',
+  discount_cents INTEGER NOT NULL DEFAULT 0,
+  tax_cents      INTEGER NOT NULL DEFAULT 0,
+  shipping_cents INTEGER NOT NULL DEFAULT 0,
+  total_cents    INTEGER NOT NULL DEFAULT 0,
+  payment_method TEXT NOT NULL DEFAULT '',
+  note           TEXT NOT NULL DEFAULT '',
+  created_at     TEXT NOT NULL DEFAULT (datetime('now'))
+);
+CREATE INDEX IF NOT EXISTS idx_purchase_orders_date ON purchase_orders(order_date);
+
+-- kind: 'stock' (product_id, packs) or 'expense' (description, category).
+-- line_cents is the line as printed on the receipt, before tax and shipping.
+CREATE TABLE IF NOT EXISTS purchase_order_lines (
+  id          INTEGER PRIMARY KEY,
+  order_id    INTEGER NOT NULL REFERENCES purchase_orders(id) ON DELETE CASCADE,
+  line_no     INTEGER NOT NULL,
+  kind        TEXT NOT NULL,
+  product_id  INTEGER REFERENCES products(id),
+  packs       REAL NOT NULL DEFAULT 0,
+  description TEXT NOT NULL DEFAULT '',
+  category    TEXT NOT NULL DEFAULT '',
+  line_cents  INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_po_lines_order ON purchase_order_lines(order_id);
+
+-- Photos or PDFs of a receipt, stored as files in the data folder's receipts/.
+-- order_id is empty between uploading and saving the order.
+CREATE TABLE IF NOT EXISTS receipt_photos (
+  id          INTEGER PRIMARY KEY,
+  order_id    INTEGER REFERENCES purchase_orders(id) ON DELETE SET NULL,
+  filename    TEXT NOT NULL,
+  mime        TEXT NOT NULL,
+  bytes       INTEGER NOT NULL,
+  uploaded_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
 /* Pre-paid client credit. Every movement is a signed row, so a balance is a SUM
    and can never drift from its history:
      deposit  +  money loaded onto the account (cash in, not revenue yet)
@@ -252,6 +298,8 @@ renameColumn('products', 'unit_cost_cents', 'pack_cost_cents');
 renameColumn('products', 'retail_price_cents', 'pack_price_cents');
 addColumn('products', 'pack_name', `TEXT NOT NULL DEFAULT ''`);
 addColumn('products', 'pack_size', 'REAL NOT NULL DEFAULT 1');
+addColumn('inventory_tx', 'purchase_order_id', 'INTEGER REFERENCES purchase_orders(id)');
+addColumn('expenses', 'purchase_order_id', 'INTEGER REFERENCES purchase_orders(id)');
 addColumn('service_types', 'package_price_cents', 'INTEGER NOT NULL DEFAULT 0');
 addColumn('service_logs', 'rate', `TEXT NOT NULL DEFAULT 'standard'`);
 addColumn('gift_redemptions', 'inventory_tx_id', 'INTEGER REFERENCES inventory_tx(id)');
