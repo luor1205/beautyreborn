@@ -120,7 +120,7 @@ function recordFailure(ip) {
 
 /* ------------------------------------------------------------------ wiring */
 
-export function createAuth({ loopbackOnly }) {
+export function createAuth({ loopbackOnly, clientAddress = (req) => req.ip }) {
   // A password is optional on loopback, mandatory anywhere else.
   const required = () => hasPassword() || !loopbackOnly;
   const authed = (req) => !required() || sessionValid(readCookie(req, COOKIE));
@@ -147,7 +147,7 @@ export function createAuth({ loopbackOnly }) {
   });
 
   routes.post('/login', (req, res) => {
-    const ip = req.ip || req.socket.remoteAddress || 'unknown';
+    const ip = clientAddress(req) || req.socket.remoteAddress || 'unknown';
     if (throttled(ip)) {
       return res.status(429).json({ error: 'Too many attempts. Wait 15 minutes and try again.' });
     }

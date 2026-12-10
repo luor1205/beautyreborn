@@ -250,6 +250,13 @@ accepted, but the password travels in the clear on your network, so:
   use Tailscale or WireGuard and reach the NAS over the VPN.
 - For HTTPS on the LAN, put it behind a reverse proxy that terminates TLS, and set
   `BR_TRUST_PROXY=1` so the session cookie is marked `Secure`.
+- Behind Cloudflare Tunnel, set `BR_TRUST_PROXY=cloudflare` (the compose file does).
+  Without it, every visitor looks like the tunnel, so ten wrong passwords from
+  anyone would lock everyone out of signing in for 15 minutes. Only set either
+  value when that proxy really is in front: otherwise a visitor can send the
+  header themselves and dodge the limit. For the same reason, don't leave the
+  app's port open beyond what the tunnel needs. Cloudflare Access in front of the
+  tunnel keeps strangers away from the login page altogether.
 
 ## Options
 
@@ -259,7 +266,7 @@ accepted, but the password travels in the clear on your network, so:
 | `BR_HOST` | `127.0.0.1` | Set to `0.0.0.0` to let other devices reach it. Doing so makes a password mandatory |
 | `BR_DATA_DIR` | `./data` | Where the database lives |
 | `BR_PASSWORD` | — | Sets the owner password on first start if none exists. Never overwrites an existing one |
-| `BR_TRUST_PROXY` | `0` | Set to `1` behind a reverse proxy, so client IPs and HTTPS detection come from `X-Forwarded-*` |
+| `BR_TRUST_PROXY` | `0` | `1` behind a reverse proxy (the visitor's address is the one that proxy adds to `X-Forwarded-For`); `cloudflare` behind Cloudflare Tunnel (from `CF-Connecting-IP`) |
 
 ## Tests
 

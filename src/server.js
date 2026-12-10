@@ -37,7 +37,22 @@ function buildId() {
 const BUILD = buildId();
 
 const app = express();
-app.set('trust proxy', process.env.BR_TRUST_PROXY === '1');
+/* Who the visitor is, for the login attempt limit. Behind a proxy every request
+   arrives from the proxy, so the real address has to come from a header, and
+   only from one the visitor cannot write:
+   - '1': a reverse proxy directly in front. Trust exactly that one hop, so the
+     address is the last X-Forwarded-For entry, the one the proxy added. The
+     first entry is whatever the visitor sent.
+   - 'cloudflare': Cloudflare Tunnel. Cloudflare sets CF-Connecting-IP itself and
+     replaces any value the visitor sent, while it passes X-Forwarded-For along. */
+const trustProxy = String(process.env.BR_TRUST_PROXY || '').trim().toLowerCase();
+if (!['', '0', '1', 'cloudflare'].includes(trustProxy)) {
+  console.warn(`BR_TRUST_PROXY="${process.env.BR_TRUST_PROXY}" is not recognised; use 1 or cloudflare. Ignoring it.`);
+}
+app.set('trust proxy', trustProxy === '1' || trustProxy === 'cloudflare' ? 1 : false);
+const clientAddress = trustProxy === 'cloudflare'
+  ? (req) => String(req.headers['cf-connecting-ip'] || '').trim() || req.ip
+  : (req) => req.ip;
 app.disable('x-powered-by');
 
 /* On loopback with no password, any request that reaches the app is trusted. A
@@ -61,7 +76,7 @@ app.use('/api', (_req, res, next) => {
   next();
 });
 
-const auth = createAuth({ loopbackOnly });
+const auth = createAuth({ loopbackOnly, clientAddress });
 app.use('/api/auth', auth.routes);
 app.use('/api', auth.guardApi, api);
 
