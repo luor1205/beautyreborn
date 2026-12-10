@@ -89,17 +89,26 @@ CREATE TABLE IF NOT EXISTS products (
   name               TEXT NOT NULL,
   sku                TEXT NOT NULL DEFAULT '',
   category           TEXT NOT NULL DEFAULT '',
+  -- Bought in packs (a bottle of 500 ml, a box of 10 masks) and used in "unit"
+  -- (ml, piece). Stock and every movement are counted in "unit". Cost, retail
+  -- price and the reorder level are per pack; the cost is the running average
+  -- of what was paid. A product with pack_size 1 is simply counted in packs.
   unit               TEXT NOT NULL DEFAULT 'each',
+  pack_name          TEXT NOT NULL DEFAULT '',
+  pack_size          REAL NOT NULL DEFAULT 1,
   reorder_level      REAL NOT NULL DEFAULT 0,
-  unit_cost_cents    INTEGER NOT NULL DEFAULT 0,
-  retail_price_cents INTEGER NOT NULL DEFAULT 0,
+  pack_cost_cents    INTEGER NOT NULL DEFAULT 0,
+  pack_price_cents   INTEGER NOT NULL DEFAULT 0,
   supplier           TEXT NOT NULL DEFAULT '',
   notes              TEXT NOT NULL DEFAULT '',
   active             INTEGER NOT NULL DEFAULT 1,
   created_at         TEXT NOT NULL DEFAULT (datetime('now'))
 );
 
--- Every stock movement. qty is a signed delta: positive adds stock, negative removes it.
+-- Every stock movement. qty is a signed delta in the product's "unit": positive
+-- adds stock, negative removes it. unit_cost_cents and unit_price_cents are per
+-- "unit" too, so they can hold fractions of a cent (a $68.94 bottle of 500 ml is
+-- 13.788 cents per ml); totals are rounded where they are reported.
 -- tx_type: purchase | sale | use | adjust | waste
 CREATE TABLE IF NOT EXISTS inventory_tx (
   id               INTEGER PRIMARY KEY,
@@ -230,6 +239,19 @@ function addColumn(table, column, definition) {
   return true;
 }
 
+/* Cost and retail price became per pack when products gained pack sizes. Every
+   product before that is one unit per pack, so the values carry over as they are. */
+function renameColumn(table, from, to) {
+  const has = (c) => !!db.prepare(`SELECT 1 FROM pragma_table_info(?) WHERE name = ?`).get(table, c);
+  if (!has(from) || has(to)) return;
+  db.exec(`ALTER TABLE ${table} RENAME COLUMN ${from} TO ${to}`);
+  console.log(`Migrated: renamed ${table}.${from} to ${to}`);
+}
+
+renameColumn('products', 'unit_cost_cents', 'pack_cost_cents');
+renameColumn('products', 'retail_price_cents', 'pack_price_cents');
+addColumn('products', 'pack_name', `TEXT NOT NULL DEFAULT ''`);
+addColumn('products', 'pack_size', 'REAL NOT NULL DEFAULT 1');
 addColumn('service_types', 'package_price_cents', 'INTEGER NOT NULL DEFAULT 0');
 addColumn('service_logs', 'rate', `TEXT NOT NULL DEFAULT 'standard'`);
 addColumn('gift_redemptions', 'inventory_tx_id', 'INTEGER REFERENCES inventory_tx(id)');

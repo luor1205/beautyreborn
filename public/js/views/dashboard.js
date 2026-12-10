@@ -1,5 +1,5 @@
 import {
-  api, el, card, pageHead, tile, pill, money, prettyDate, dataTable, daysBetween, todayISO,
+  api, el, card, pageHead, tile, pill, money, prettyDate, dataTable, daysBetween, todayISO, stockText, plural, packName,
 } from '../core.js';
 
 export async function render() {
@@ -32,8 +32,8 @@ export async function render() {
       dataTable({
         columns: [
           { key: 'name', label: 'Product', cls: 'wrap' },
-          { key: 'qty_on_hand', label: 'On hand', align: 'num', render: (r) => `${r.qty_on_hand} ${r.unit}` },
-          { key: 'reorder_level', label: 'Reorder at', align: 'num' },
+          { key: 'qty_on_hand', label: 'On hand', align: 'num', render: (r) => stockText(r, r.qty_on_hand) },
+          { key: 'reorder_level', label: 'Reorder at', align: 'num', render: (r) => `${r.reorder_level} ${plural(packName(r), r.reorder_level)}` },
           { key: 'supplier', label: 'Supplier' },
         ],
         rows: d.low_stock,

@@ -125,7 +125,8 @@ function crud(path, { table, parse, listSql, oneSql, orderBy = 'id DESC', skipDe
     res.status(201).json(db.prepare(`SELECT * FROM (${one}) WHERE id = ?`).get(info.lastInsertRowid));
   }));
 
-  api.put(`${path}/:id`, h((req) => {
+  // One transaction, so a beforeUpdate that writes is undone if the update fails.
+  api.put(`${path}/:id`, h((req) => db.transaction(() => {
     const id = int(req.params.id);
     const data = parse(req.body || {});
     beforeUpdate?.(id, data);
@@ -135,7 +136,7 @@ function crud(path, { table, parse, listSql, oneSql, orderBy = 'id DESC', skipDe
       .run([...cols.map((c) => data[c]), id]);
     if (info.changes === 0) throw new HttpError(404, 'Not found');
     return db.prepare(`SELECT * FROM (${one}) WHERE id = ?`).get(id);
-  }));
+  })()));
 
   // Tables with referencing rows register their own guarded delete instead.
   if (skipDelete) return;
@@ -221,7 +222,7 @@ api.get('/clients/:id/history', h((req) => {
       .all(id, id),
     retail: db
       .prepare(
-        `SELECT t.*, p.name AS product_name
+        `SELECT t.*, p.name AS product_name, p.unit, p.pack_name, p.pack_size
          FROM inventory_tx t JOIN products p ON p.id = t.product_id
          WHERE t.client_id = ? AND t.tx_type = 'sale'
          ORDER BY t.tx_date DESC`
@@ -373,7 +374,7 @@ const SERVICE_LIST = `
                    WHERE r.service_log_id = s.id), 0)            AS gift_applied_cents,
          COALESCE((SELECT -SUM(a.amount_cents) FROM account_tx a
                    WHERE a.service_log_id = s.id AND a.tx_type = 'redeem'), 0) AS account_applied_cents,
-         COALESCE((SELECT SUM(-t.qty * t.unit_cost_cents) FROM inventory_tx t
+         COALESCE((SELECT ROUND(SUM(-t.qty * t.unit_cost_cents)) FROM inventory_tx t
                    WHERE t.service_log_id = s.id AND t.tx_type = 'use'), 0) AS product_cost_cents
   FROM service_logs s
   JOIN clients c ON c.id = s.client_id
@@ -465,12 +466,13 @@ function writeServiceChildren(serviceId, body, data) {
     const productId = nullableId(row.product_id);
     const qty = num(row.qty);
     if (!productId || qty <= 0) continue;
-    const product = db.prepare(`SELECT unit_cost_cents FROM products WHERE id = ?`).get(productId);
+    const product = db.prepare(`SELECT * FROM products WHERE id = ?`).get(productId);
     if (!product) throw bad('Product not found');
+    // qty is in the product's usage unit (ml, piece), costed at the average cost.
     db.prepare(
       `INSERT INTO inventory_tx (tx_date, product_id, tx_type, qty, unit_cost_cents, client_id, service_log_id, note)
        VALUES (?, ?, 'use', ?, ?, ?, ?, ?)`
-    ).run(data.service_date, productId, -qty, product.unit_cost_cents, data.client_id, serviceId, str(row.note));
+    ).run(data.service_date, productId, -qty, costPerUnit(product), data.client_id, serviceId, str(row.note));
   }
 }
 
@@ -509,7 +511,7 @@ api.get('/services/:id', h((req) => {
   if (!row) throw new HttpError(404, 'Not found');
   row.products_used = db
     .prepare(
-      `SELECT t.id, t.product_id, -t.qty AS qty, t.note, p.name AS product_name, p.unit
+      `SELECT t.id, t.product_id, -t.qty AS qty, t.note, p.name AS product_name, p.unit, p.pack_name, p.pack_size
        FROM inventory_tx t JOIN products p ON p.id = t.product_id
        WHERE t.service_log_id = ? AND t.tx_type = 'use'`
     )
@@ -568,6 +570,9 @@ api.delete('/services/:id', h((req) => {
 
 /* ----------------------------------------------------------------- products */
 
+/** Cost of one usage unit (one ml, one piece) at the product's average cost. */
+const costPerUnit = (product) => product.pack_cost_cents / (product.pack_size || 1);
+
 crud('/products', {
   table: 'products',
   listSql: `SELECT * FROM product_stock`,
@@ -576,18 +581,51 @@ crud('/products', {
   parse: (b) => {
     const name = str(b.name);
     if (!name) throw bad('Product name is required');
+    const unit = str(b.unit, 'each');
+    const packSize = num(b.pack_size, 1);
+    if (!(packSize > 0)) throw bad('Pack size must be more than zero');
+    const reorder = num(b.reorder_level);
+    if (reorder < 0) throw bad('Reorder level cannot be negative');
     return {
       name,
       sku: str(b.sku),
       category: str(b.category),
-      unit: str(b.unit, 'each'),
-      reorder_level: num(b.reorder_level),
-      unit_cost_cents: cents(b.unit_cost_cents, 'Unit cost'),
-      retail_price_cents: cents(b.retail_price_cents, 'Retail price'),
+      unit,
+      // One per pack needs no pack name: it is counted in its unit.
+      pack_name: packSize === 1 ? str(b.pack_name) : str(b.pack_name) || 'pack',
+      pack_size: packSize,
+      reorder_level: reorder,
+      pack_cost_cents: cents(b.pack_cost_cents, 'Cost per pack'),
+      pack_price_cents: cents(b.pack_price_cents, 'Retail price'),
       supplier: str(b.supplier),
       notes: str(b.notes),
       active: bool(b.active),
     };
+  },
+  /* A new pack size means one of two things, told apart by the usage unit.
+     - The unit changes too (counted in bottles, now used by the ml): stock was
+       counted in packs, so the packs stay and their contents change. 3 bottles
+       become 1,500 ml at 500 ml a bottle; every past movement is converted alike
+       so totals and history still agree.
+     - The unit stays (already counted in ml, now bought in 250 ml jars): stock is
+       already right. Only the pack changes, so cost, price and the reorder level,
+       which are per pack, are scaled to mean the same per ml, unless this same
+       edit sets them. */
+  beforeUpdate: (id, data) => {
+    const old = db.prepare(`SELECT * FROM products WHERE id = ?`).get(id);
+    if (!old || old.pack_size === data.pack_size) return;
+    const factor = data.pack_size / old.pack_size;
+    if (data.unit !== old.unit) {
+      db.prepare(
+        `UPDATE inventory_tx
+            SET qty = qty * ?, unit_cost_cents = unit_cost_cents / ?, unit_price_cents = unit_price_cents / ?
+          WHERE product_id = ?`
+      ).run(factor, factor, factor, id);
+      return;
+    }
+    if (data.pack_cost_cents === old.pack_cost_cents) data.pack_cost_cents = Math.round(old.pack_cost_cents * factor);
+    if (data.pack_price_cents === old.pack_price_cents) data.pack_price_cents = Math.round(old.pack_price_cents * factor);
+    if (data.reorder_level === old.reorder_level) data.reorder_level = Math.round((old.reorder_level / factor) * 100) / 100;
   },
 });
 
@@ -602,12 +640,12 @@ api.delete('/products/:id', h((req) => {
   return { deleted: true };
 }));
 
-const TX_TYPES = new Set(['purchase', 'sale', 'use', 'adjust', 'waste']);
-/** Movements that must reduce stock; the UI sends a positive qty and we sign it here. */
-const OUTBOUND = new Set(['sale', 'use', 'waste']);
+/* What a movement request may be. 'count' is a stock count: it is stored as an
+   'adjust' for the difference between what was counted and what was on hand. */
+const TX_TYPES = new Set(['purchase', 'sale', 'use', 'adjust', 'waste', 'count']);
 
 const INVENTORY_LIST = `
-  SELECT t.*, p.name AS product_name, p.unit,
+  SELECT t.*, p.name AS product_name, p.unit, p.pack_name, p.pack_size,
          TRIM(c.first_name || ' ' || c.last_name) AS client_name,
          COALESCE((SELECT SUM(r.amount_cents) FROM gift_redemptions r
                    WHERE r.inventory_tx_id = t.id), 0) AS gift_applied_cents
@@ -636,13 +674,44 @@ api.post('/inventory-tx', h((req, res) => {
   const product = db.prepare(`SELECT * FROM products WHERE id = ?`).get(productId);
   if (!product) throw bad('Product not found');
 
-  const magnitude = num(b.qty);
-  if (magnitude === 0) throw bad('Quantity cannot be zero');
-  // 'adjust' is the only type where the caller controls the sign.
-  const qty = type === 'adjust' ? magnitude : OUTBOUND.has(type) ? -Math.abs(magnitude) : Math.abs(magnitude);
+  /* Receiving and selling are in whole packs; using, writing off and correcting
+     are in the usage unit (ml, piece). Stock is always kept in the usage unit.
+     `packs` is the count of packs; `qty` is accepted too, as packs, so a product
+     with one unit per pack works the same either way. */
+  const size = product.pack_size || 1;
+  const onHand = db.prepare(`SELECT COALESCE(SUM(qty), 0) AS v FROM inventory_tx WHERE product_id = ?`).get(productId).v;
+  const packs = num(b.packs ?? b.qty);
+  let qty;
+  let unitCost = costPerUnit(product);
+  let unitPrice = 0;
+  let stored = type;
+  let note = str(b.note);
+  if (type === 'purchase' || type === 'sale') {
+    if (!(packs > 0)) throw bad('Enter how many were ' + (type === 'sale' ? 'sold' : 'received'));
+    qty = (type === 'sale' ? -1 : 1) * packs * size;
+    if (type === 'purchase') {
+      unitCost = cents(b.pack_cost_cents ?? b.unit_cost_cents, 'Cost per pack', product.pack_cost_cents) / size;
+    } else {
+      unitPrice = cents(b.pack_price_cents ?? b.unit_price_cents, 'Price per pack', product.pack_price_cents) / size;
+    }
+  } else if (type === 'waste' || type === 'use') {
+    const amount = num(b.qty);
+    if (!(amount > 0)) throw bad('Enter how much was ' + (type === 'use' ? 'used' : 'written off'));
+    // A whole bottle that spoiled can be written off as packs.
+    qty = -amount * (type === 'waste' && b.in_packs ? size : 1);
+  } else if (type === 'count') {
+    const counted = num(b.counted_qty, NaN);
+    if (!(counted >= 0)) throw bad('Enter what was counted');
+    qty = Math.round((counted - onHand) * 1000) / 1000;
+    if (qty === 0) throw bad('That matches what is on hand, so there is nothing to change.');
+    stored = 'adjust';
+    note = note || 'Stock count';
+  } else {
+    qty = num(b.qty);
+    if (qty === 0) throw bad('Quantity cannot be zero');
+  }
 
   const txDate = date(b.tx_date, { required: true, field: 'tx_date' });
-  const unitPrice = cents(b.unit_price_cents, 'Unit price', type === 'sale' ? product.retail_price_cents : 0);
   // Gift card value is recorded separately below, so it is not a method here.
   const method = type === 'sale' ? str(b.payment_method, 'card').toLowerCase() : '';
   if (type === 'sale' && (!PAYMENT_METHODS.has(method) || method === 'gift_certificate')) {
@@ -656,17 +725,15 @@ api.post('/inventory-tx', h((req, res) => {
            (tx_date, product_id, tx_type, qty, unit_cost_cents, unit_price_cents, client_id, payment_method, note)
          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
       )
-      .run(
-        txDate,
-        productId,
-        type,
-        qty,
-        cents(b.unit_cost_cents, 'Unit cost', product.unit_cost_cents),
-        unitPrice,
-        nullableId(b.client_id),
-        method,
-        str(b.note)
-      );
+      .run(txDate, productId, stored, qty, unitCost, unitPrice, nullableId(b.client_id), method, note);
+
+    // Receiving updates the product's cost to the average of what is on hand and
+    // what just arrived, so later use and sales are costed at what stock cost.
+    if (type === 'purchase') {
+      const before = Math.max(onHand, 0);
+      const average = (before * costPerUnit(product) + qty * unitCost) / (before + qty);
+      db.prepare(`UPDATE products SET pack_cost_cents = ? WHERE id = ?`).run(Math.round(average * size), productId);
+    }
 
     // A sale paid partly or wholly with a gift card: the redemption is tied to
     // the sale, so retail cash only counts what the client paid that day.
@@ -899,19 +966,19 @@ function summary(from, to) {
     `SELECT COUNT(DISTINCT client_id) v FROM service_logs WHERE service_date BETWEEN ? AND ?`, from, to);
 
   const retailRevenue = scalar(
-    `SELECT COALESCE(SUM(-qty * unit_price_cents), 0) v FROM inventory_tx
+    `SELECT COALESCE(ROUND(SUM(-qty * unit_price_cents)), 0) v FROM inventory_tx
      WHERE tx_type = 'sale' AND tx_date BETWEEN ? AND ?`, from, to);
   const retailCogs = scalar(
-    `SELECT COALESCE(SUM(-qty * unit_cost_cents), 0) v FROM inventory_tx
+    `SELECT COALESCE(ROUND(SUM(-qty * unit_cost_cents)), 0) v FROM inventory_tx
      WHERE tx_type = 'sale' AND tx_date BETWEEN ? AND ?`, from, to);
   const backBarCost = scalar(
-    `SELECT COALESCE(SUM(-qty * unit_cost_cents), 0) v FROM inventory_tx
+    `SELECT COALESCE(ROUND(SUM(-qty * unit_cost_cents)), 0) v FROM inventory_tx
      WHERE tx_type = 'use' AND tx_date BETWEEN ? AND ?`, from, to);
   const wasteCost = scalar(
-    `SELECT COALESCE(SUM(-qty * unit_cost_cents), 0) v FROM inventory_tx
+    `SELECT COALESCE(ROUND(SUM(-qty * unit_cost_cents)), 0) v FROM inventory_tx
      WHERE tx_type = 'waste' AND tx_date BETWEEN ? AND ?`, from, to);
   const inventoryPurchases = scalar(
-    `SELECT COALESCE(SUM(qty * unit_cost_cents), 0) v FROM inventory_tx
+    `SELECT COALESCE(ROUND(SUM(qty * unit_cost_cents)), 0) v FROM inventory_tx
      WHERE tx_type = 'purchase' AND tx_date BETWEEN ? AND ?`, from, to);
 
   const operatingExpenses = scalar(
@@ -997,7 +1064,7 @@ function summary(from, to) {
   const cashOut = inventoryPurchases + operatingExpenses + accountRefunded + giftRefunded;
 
   const inventoryValue = scalar(
-    `SELECT COALESCE(SUM(s.qty_on_hand * s.unit_cost_cents), 0) v FROM product_stock s`);
+    `SELECT COALESCE(ROUND(SUM(s.qty_on_hand * s.pack_cost_cents / s.pack_size)), 0) v FROM product_stock s`);
 
   return {
     from,
@@ -1131,8 +1198,8 @@ api.get('/reports/by-payment-method', h((req) => {
      GROUP BY m`).all(from, to));
   add('retail_cents', db.prepare(
     `SELECT t.payment_method m,
-            SUM(-t.qty * t.unit_price_cents
-                - COALESCE((SELECT SUM(r.amount_cents) FROM gift_redemptions r WHERE r.inventory_tx_id = t.id), 0)) v
+            ROUND(SUM(-t.qty * t.unit_price_cents
+                - COALESCE((SELECT SUM(r.amount_cents) FROM gift_redemptions r WHERE r.inventory_tx_id = t.id), 0))) v
      FROM inventory_tx t WHERE t.tx_type = 'sale' AND t.tx_date BETWEEN ? AND ?
      GROUP BY m`).all(from, to));
   add('gift_sales_cents', db.prepare(
@@ -1237,11 +1304,12 @@ api.get('/reports/dashboard', h(() => {
       .prepare(
         // Negative stock always surfaces, even with no reorder level set: it means
         // product was used that was never recorded as received.
-        `SELECT id, name, unit, qty_on_hand, reorder_level, supplier
+        // The reorder level is in packs; stock is in the usage unit.
+        `SELECT id, name, unit, pack_name, pack_size, qty_on_hand, reorder_level, supplier
          FROM product_stock
          WHERE active = 1
-           AND (qty_on_hand < 0 OR (reorder_level > 0 AND qty_on_hand <= reorder_level))
-         ORDER BY (qty_on_hand - reorder_level), name`
+           AND (qty_on_hand < 0 OR (reorder_level > 0 AND qty_on_hand <= reorder_level * pack_size))
+         ORDER BY (qty_on_hand / pack_size - reorder_level), name`
       )
       .all(),
     outstanding_gifts: db

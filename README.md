@@ -34,9 +34,15 @@ real records. To start over for real, delete the `data/` folder.
 
 1. **Setup → New service type** — add the treatments you offer with their standard
    prices. Logging a visit then becomes two clicks.
-2. **Inventory → New product** — add what you stock. Set a *retail price* for
-   anything you sell to clients; leave it at 0 for back-bar-only product. Set a
-   *reorder level* and the dashboard will tell you when to buy more.
+2. **Inventory → New product** — add what you stock, the way it comes and the
+   way you use it: a cream in 500 ml bottles used by the ml is *bottle*, *500*,
+   *ml*; sheet masks in boxes of 10 are *box*, *10*, *piece*; something used or
+   sold whole is *tube*, *1*, *tube*. Cost, *retail price* and *reorder level*
+   are per pack. Leave the retail price at 0 for back-bar-only product.
+   Receiving and selling are in whole packs, use in treatments is in ml or
+   pieces, and stock reads as full packs plus the open one: "2 bottles + 380 ml".
+   *Count* takes a shelf count the same way. Each delivery updates the cost to
+   the average of what you have paid.
 3. **Clients → New client** — or add them as you go.
 
 If you sell packages, set a *package price* on each service in step 1 — that's the
@@ -50,7 +56,7 @@ rate a pre-paid client is charged. See
 | **Dashboard** | Month-to-date revenue and net income, what was collected today, what needs reordering, gift cards expiring soon, clients you have not seen in 90 days |
 | **Clients** | Contact details, skin type, allergies, notes, plus each client's full visit history, pre-paid balance, gift cards and retail purchases |
 | **Services** | Every treatment: date, client, service, rate, price, gratuity, payment method, gift card or pre-paid credit applied, product consumed, notes |
-| **Inventory** | Products with live stock on hand, and the full movement ledger behind it (received, sold, used, adjusted, written off) |
+| **Inventory** | Products bought in packs and used in ml or pieces, with live stock on hand as full packs plus the open one, and the full movement ledger behind it (received, sold, used, counted, written off) |
 | **Gift cards** | Issue, track, redeem, void. Shows the balance on every card and the total you still owe |
 | **Pre-paid accounts** | Load funds onto a client's account, spend them at your package rate, refund what's left. Lives on each client's page |
 | **Expenses** | Rent, utilities, insurance and the like, grouped by category |

@@ -1,6 +1,6 @@
 import {
   api, el, card, pageHead, tile, money, prettyDate, dataTable, openForm, confirmDialog,
-  toast, reload, clientName, titleCase, pill, button, todayISO, paymentOptions, moneyOptions,
+  toast, reload, clientName, titleCase, pill, button, todayISO, paymentOptions, moneyOptions, stockText,
 } from '../core.js';
 
 const FIELDS = (values = {}) => [
@@ -251,7 +251,7 @@ async function detail(id) {
         columns: [
           { key: 'tx_date', label: 'Date', render: (r) => prettyDate(r.tx_date) },
           { key: 'product_name', label: 'Product', cls: 'wrap' },
-          { key: 'qty', label: 'Qty', align: 'num', render: (r) => -r.qty },
+          { key: 'qty', label: 'Qty', align: 'num', render: (r) => stockText(r, -r.qty) },
           { key: 'total', label: 'Total', align: 'num', render: (r) => money(-r.qty * r.unit_price_cents) },
         ],
         rows: retail,

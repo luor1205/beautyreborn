@@ -42,6 +42,47 @@ const USD0 = new Intl.NumberFormat('en-US', { style: 'currency', currency: 'USD'
 
 export const money = (cents) => USD.format((Number(cents) || 0) / 100);
 
+/* ------------------------------------------------------------ packs */
+
+// Measures read the same for any amount: "1 ml", "10 ml".
+const MEASURES = new Set(['ml', 'l', 'g', 'kg', 'mg', 'oz', 'fl oz', 'cc', 'each']);
+
+/** "bottle" → "bottles", "box" → "boxes"; measures such as ml stay as they are. */
+export function plural(word, n) {
+  if (Math.abs(n) === 1 || !word || MEASURES.has(word.toLowerCase())) return word;
+  if (/(s|x|z|ch|sh)$/i.test(word)) return `${word}es`;
+  if (/[^aeiou]y$/i.test(word)) return `${word.slice(0, -1)}ies`;
+  return `${word}s`;
+}
+
+const tidy = (n) => Number((Math.round(n * 100) / 100).toFixed(2));
+
+/** What a product comes in: "bottle" for a 500 ml bottle, its unit when it is one per pack. */
+export const packName = (p) => (p.pack_size > 1 ? p.pack_name || 'pack' : p.pack_name || p.unit);
+
+/** "bottle of 500 ml", "box of 10 pieces", or "tube" for one per pack. */
+export const packLabel = (p) => (p.pack_size > 1
+  ? `${packName(p)} of ${tidy(p.pack_size)} ${plural(p.unit, p.pack_size)}`
+  : packName(p));
+
+/**
+ * An amount in a product's usage unit, read the way it is counted: whole packs
+ * and what is left over, "2 bottles + 380 ml". Used for stock on hand and for
+ * movements alike; a sale of one bottle reads "1 bottle", a use "10 ml".
+ */
+export function stockText(p, units) {
+  const size = p.pack_size || 1;
+  const sign = units < 0 ? '−' : '';
+  const abs = Math.abs(units);
+  if (size === 1) return `${sign}${tidy(abs)} ${plural(packName(p), abs)}`;
+  const full = Math.floor(abs / size + 1e-9);
+  const rest = tidy(abs - full * size);
+  const parts = [];
+  if (full) parts.push(`${full} ${plural(packName(p), full)}`);
+  if (rest) parts.push(`${rest} ${plural(p.unit, rest)}`);
+  return sign + (parts.join(' + ') || `0 ${plural(packName(p), 0)}`);
+}
+
 /** Compact form for axis ticks and large tile values: $1.2K, $3.4M. */
 export function moneyShort(cents) {
   const dollars = (Number(cents) || 0) / 100;

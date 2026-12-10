@@ -47,33 +47,43 @@ const run = db.transaction(() => {
        VALUES (?, ?, ?, ?)`
     ).run(name, dollars(price), dollars(packagePrice), minutes).lastInsertRowid);
 
+  /* Bought in packs, used in smaller units. The serum and cleanser are both used
+     on the back bar and sold by the bottle. Cost and retail price are per pack;
+     restockPacks is how many of each arrive in a monthly restock, roughly what
+     a month of visits uses, so a few products end up due for reordering. */
   const products = [
-    ['Vitamin C Serum 30ml', 'Serum', 'each', 2, 2400, 6800, 'Hale & Hearty Labs'],
-    ['Hydrating Cleanser 200ml', 'Cleanser', 'each', 3, 1100, 3200, 'Hale & Hearty Labs'],
-    ['Glycolic Peel Solution 100ml', 'Peel', 'ml', 50, 65, 0, 'Dermaline Pro'],
-    ['Enzyme Mask 250ml', 'Mask', 'ml', 100, 32, 0, 'Dermaline Pro'],
-    ['SPF 46 Mineral 60ml', 'Sun care', 'each', 4, 1600, 4200, 'Solaris Skin'],
-    ['Nitrile Gloves (box of 100)', 'Supplies', 'box', 2, 1200, 0, 'ClinicSupply Co'],
-    ['Retinol Night Cream 50ml', 'Treatment', 'each', 2, 2800, 7400, 'Hale & Hearty Labs'],
-  ].map(([name, category, unit, reorder, cost, retail, supplier]) =>
+    ['Vitamin C Serum 30ml', 'Serum', 'bottle', 30, 'ml', 2, 2400, 6800, 'Hale & Hearty Labs'],
+    ['Hydrating Cleanser 200ml', 'Cleanser', 'bottle', 200, 'ml', 3, 1100, 3200, 'Hale & Hearty Labs'],
+    ['Glycolic Peel Solution 100ml', 'Peel', 'bottle', 100, 'ml', 3, 6500, 0, 'Dermaline Pro'],
+    ['Enzyme Mask 250ml', 'Mask', 'jar', 250, 'ml', 2, 8000, 0, 'Dermaline Pro'],
+    ['SPF 46 Mineral 60ml', 'Sun care', '', 1, 'tube', 4, 1600, 4200, 'Solaris Skin'],
+    ['Nitrile Gloves', 'Supplies', 'box', 100, 'glove', 1, 1200, 0, 'ClinicSupply Co'],
+    ['Retinol Night Cream 50ml', 'Treatment', '', 1, 'jar', 2, 2800, 7400, 'Hale & Hearty Labs'],
+    ['Hydrogel Sheet Masks', 'Mask', 'box', 10, 'piece', 2, 2500, 0, 'Dermaline Pro'],
+  ].map(([name, category, packName, packSize, unit, reorder, cost, retail, supplier]) =>
     db.prepare(
-      `INSERT INTO products (name, category, unit, reorder_level, unit_cost_cents, retail_price_cents, supplier)
-       VALUES (?, ?, ?, ?, ?, ?, ?)`
-    ).run(name, category, unit, reorder, cost, retail, supplier).lastInsertRowid);
+      `INSERT INTO products (name, category, pack_name, pack_size, unit, reorder_level, pack_cost_cents, pack_price_cents, supplier, notes)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+    ).run(name, category, packName, packSize, unit, reorder, cost, retail, supplier, '').lastInsertRowid);
+  const restockPacks = [2, 3, 3, 2, 3, 1, 3, 1];
 
+  // qty is in the usage unit; cost and price are per usage unit, as the app stores them.
   const addTx = (date, productId, type, qty, cost, price = 0, clientId = null, serviceId = null) =>
     db.prepare(
       `INSERT INTO inventory_tx (tx_date, product_id, tx_type, qty, unit_cost_cents, unit_price_cents, client_id, service_log_id, payment_method)
        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
     ).run(date, productId, type, qty, cost, price, clientId, serviceId,
       type === 'sale' ? (Math.random() < 0.75 ? 'card' : 'cash') : '');
+  const productRow = (id) => db.prepare(`SELECT * FROM products WHERE id = ?`).get(id);
+  const perUnit = (p, packCents) => packCents / p.pack_size;
 
   // Opening stock, then a restock every month, sized so the back bar never runs dry.
-  for (const id of products) {
-    const product = db.prepare(`SELECT * FROM products WHERE id = ?`).get(id);
-    const batch = product.unit === 'each' ? 12 : product.unit === 'box' ? 6 : 1500;
-    for (const day of [-150, -120, -90, -60, -30]) addTx(iso(day), id, 'purchase', batch, product.unit_cost_cents);
-  }
+  products.forEach((id, i) => {
+    const product = productRow(id);
+    for (const day of [-150, -120, -90, -60, -30]) {
+      addTx(iso(day), id, 'purchase', restockPacks[i] * product.pack_size, perUnit(product, product.pack_cost_cents));
+    }
+  });
 
   /* Two clients buy a pre-paid package up front, so the demo shows the package
      rate and the liability it creates. Balances are tracked as we go so a visit
@@ -128,16 +138,23 @@ const run = db.transaction(() => {
         balances.set(clientId, balance - price);
       }
 
-      // Back-bar product consumed by the treatment.
+      // Back-bar product consumed by the treatment: some ml of a peel or mask,
+      // a little cleanser, and a sheet mask now and then.
       const consumable = products[Math.random() < 0.5 ? 2 : 3];
-      const product = db.prepare(`SELECT * FROM products WHERE id = ?`).get(consumable);
-      addTx(iso(day), consumable, 'use', -(8 + Math.round(Math.random() * 10)), product.unit_cost_cents, 0, clientId, serviceId);
+      const product = productRow(consumable);
+      addTx(iso(day), consumable, 'use', -(8 + Math.round(Math.random() * 10)), perUnit(product, product.pack_cost_cents), 0, clientId, serviceId);
+      const cleanser = productRow(products[1]);
+      addTx(iso(day), cleanser.id, 'use', -5, perUnit(cleanser, cleanser.pack_cost_cents), 0, clientId, serviceId);
+      if (Math.random() < 0.3) {
+        const masks = productRow(products[7]);
+        addTx(iso(day), masks.id, 'use', -1, perUnit(masks, masks.pack_cost_cents), 0, clientId, serviceId);
+      }
 
-      // Occasional retail add-on.
+      // Occasional retail add-on, sold by the bottle, tube or jar.
       if (Math.random() < 0.18) {
-        const retailId = pick([products[0], products[1], products[4], products[6]]);
-        const retail = db.prepare(`SELECT * FROM products WHERE id = ?`).get(retailId);
-        addTx(iso(day), retailId, 'sale', -1, retail.unit_cost_cents, retail.retail_price_cents, clientId);
+        const retail = productRow(pick([products[0], products[1], products[4], products[6]]));
+        addTx(iso(day), retail.id, 'sale', -retail.pack_size, perUnit(retail, retail.pack_cost_cents),
+          perUnit(retail, retail.pack_price_cents), clientId);
       }
     }
     day += 1;

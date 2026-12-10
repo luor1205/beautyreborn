@@ -268,7 +268,8 @@ try {
   check('service recorded with price and gratuity', logged?.price_cents === 15500 && logged?.gratuity_cents === 3000,
     logged ? `${logged.price_cents}/${logged.gratuity_cents}` : 'not found');
   check('gift card value applied to the service', logged?.gift_applied_cents === 5000, String(logged?.gift_applied_cents));
-  check('product usage costed onto the service', logged?.product_cost_cents === products[0].unit_cost_cents * 2,
+  check('product usage costed onto the service',
+    logged?.product_cost_cents === Math.round(products[0].pack_cost_cents / products[0].pack_size * 2),
     String(logged?.product_cost_cents));
 
   const cardAfter = (await apiGet('/gift-certificates')).find((g) => g.id === openCard.id);
@@ -594,7 +595,8 @@ try {
 
   /* 12. A gift card paying for a retail sale, and a redemption tied to nothing */
   const cardG = await post('/gift-certificates', { code: `GC-RETAIL-${tag}`, issue_date: '2026-10-13', face_value_cents: 6000 });
-  const product = (await apiGet('/products')).find((p) => p.active && p.retail_price_cents > 0);
+  const product = (await apiGet('/products')).find((p) => p.active && p.pack_price_cents > 0);
+  const packWord = product.pack_name || product.unit;
   const retailDay = '/reports/summary?from=2026-10-14&to=2026-10-14';
   const beforeSale = await apiGet(retailDay);
   const methodsDay = '/reports/by-payment-method?from=2026-10-14&to=2026-10-14';
@@ -604,8 +606,8 @@ try {
   await clickInRow(product.name, 'Sell');
   await sleep(500);
   await setField('Date', '2026-10-14');
-  await setField('Quantity sold', '1');
-  await setField('Price per unit', '40');
+  await setField(`${packWord[0].toUpperCase()}${packWord.slice(1)}s sold`, '1');
+  await setField(`Price per ${packWord}`, '40');
   await setField('Payment method', 'cash');
   await setField('Paid with gift card', String(cardG.id));
   await setField('Amount from gift card', '25');
@@ -693,9 +695,9 @@ try {
     ['/services', { service_date: '2026-10-15', client_id: rowan.id, price_cents: 8500, gratuity_cents: -1000, payment_method: 'card' }, 'Gratuity'],
     ['/expenses', { expense_date: '2026-10-15', category: 'Supplies', amount_cents: -2500 }, 'Amount'],
     ['/gift-certificates', { issue_date: '2026-10-15', face_value_cents: 5000, amount_paid_cents: -5000, payment_method: 'card' }, 'Amount paid'],
-    ['/products', { name: `Negative ${tag}`, unit_cost_cents: -100, retail_price_cents: 500 }, 'Unit cost'],
-    ['/products', { name: `Negative ${tag}`, unit_cost_cents: 100, retail_price_cents: -500 }, 'Retail price'],
-    ['/inventory-tx', { tx_date: '2026-10-15', product_id: product.id, tx_type: 'sale', qty: 1, unit_price_cents: -4000, payment_method: 'card' }, 'Unit price'],
+    ['/products', { name: `Negative ${tag}`, pack_cost_cents: -100, pack_price_cents: 500 }, 'Cost per pack'],
+    ['/products', { name: `Negative ${tag}`, pack_cost_cents: 100, pack_price_cents: -500 }, 'Retail price'],
+    ['/inventory-tx', { tx_date: '2026-10-15', product_id: product.id, tx_type: 'sale', packs: 1, pack_price_cents: -4000, payment_method: 'card' }, 'Price per pack'],
   ];
   for (const [path, body, label] of negatives) {
     const res = await post(path, body);
@@ -755,6 +757,53 @@ try {
   check('an expired gift card shows a warning on the visit form',
     expiredHint.text.includes('Expired Jan 1, 2026') && expiredHint.warn, JSON.stringify(expiredHint));
   await click('Close', 'document.getElementById("modal-root")');
+
+  /* 13e. Products bought in packs and used in smaller units */
+  const cream = await post('/products', { name: `Pack Cream ${tag}`, pack_name: 'bottle', pack_size: 500, unit: 'ml',
+    pack_cost_cents: 6000, pack_price_cents: 9000, reorder_level: 1 });
+  const stockOf = async (id) => (await apiGet('/products')).find((p) => p.id === id);
+  await post('/inventory-tx', { tx_date: '2026-10-16', product_id: cream.id, tx_type: 'purchase', packs: 2, pack_cost_cents: 6000 });
+  await post('/inventory-tx', { tx_date: '2026-10-16', product_id: cream.id, tx_type: 'purchase', packs: 1, pack_cost_cents: 7500 });
+  let c = await stockOf(cream.id);
+  check('receiving packs adds stock in the usage unit', c.qty_on_hand === 1500, String(c.qty_on_hand));
+  check('receiving sets the cost to the average paid', c.pack_cost_cents === 6500, String(c.pack_cost_cents));
+  const used = await post('/inventory-tx', { tx_date: '2026-10-16', product_id: cream.id, tx_type: 'use', qty: 10 });
+  check('using 10 ml costs a share of the bottle', Math.round(-used.qty * used.unit_cost_cents) === 130,
+    `${used.qty} ml at ${used.unit_cost_cents}`);
+  const sold = await post('/inventory-tx', { tx_date: '2026-10-16', product_id: cream.id, tx_type: 'sale', packs: 1, payment_method: 'card' });
+  check('selling a bottle takes a whole bottle at the bottle price',
+    sold.qty === -500 && Math.round(-sold.qty * sold.unit_price_cents) === 9000, `${sold.qty} at ${sold.unit_price_cents}`);
+  await goto('#/inventory');
+  await sleep(300);
+  await clickInRow(`Pack Cream ${tag}`, 'Count');
+  await sleep(400);
+  await setField('Full bottles', '1');
+  await setField('Plus in the open bottle (ml)', '400');
+  await click('Count stock', 'document.getElementById("modal-root")');
+  await sleep(800);
+  c = await stockOf(cream.id);
+  check('a stock count in bottles and ml sets what is on hand', c.qty_on_hand === 900, String(c.qty_on_hand));
+  const shown = await js(`[...document.querySelectorAll('table.data tbody tr')]
+    .find(r => r.textContent.includes(${JSON.stringify(`Pack Cream ${tag}`)}))?.textContent || ''`);
+  check('stock reads as full bottles plus the open one', shown.includes('1 bottle + 400 ml'), shown.slice(0, 120));
+  const sameCount = await post('/inventory-tx', { tx_date: '2026-10-16', product_id: cream.id, tx_type: 'count', counted_qty: 900 });
+  check('a count that matches changes nothing', /nothing to change/.test(String(sameCount.error)), sameCount.error || 'saved');
+
+  const tubes = await post('/products', { name: `Pack Convert ${tag}`, unit: 'bottle', pack_size: 1, pack_cost_cents: 5000 });
+  await post('/inventory-tx', { tx_date: '2026-10-16', product_id: tubes.id, tx_type: 'purchase', packs: 3 });
+  await js(`fetch('/api/products/${tubes.id}', { method: 'PUT', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ name: 'Pack Convert ${tag}', pack_name: 'bottle', pack_size: 500, unit: 'ml', pack_cost_cents: 5000 }) }).then(r => r.json())`);
+  const converted = await stockOf(tubes.id);
+  check('a new pack size converts the stock on hand', converted.qty_on_hand === 1500, String(converted.qty_on_hand));
+  // Already counted in ml: the stock stays, and the cost per ml holds at the new pack size.
+  const byMl = await post('/products', { name: `Pack Ml ${tag}`, unit: 'ml', pack_size: 1, pack_cost_cents: 32, reorder_level: 100 });
+  await post('/inventory-tx', { tx_date: '2026-10-16', product_id: byMl.id, tx_type: 'purchase', packs: 1000 });
+  await js(`fetch('/api/products/${byMl.id}', { method: 'PUT', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ name: 'Pack Ml ${tag}', pack_name: 'jar', pack_size: 250, unit: 'ml', pack_cost_cents: 32, reorder_level: 100 }) }).then(r => r.json())`);
+  const jar = await stockOf(byMl.id);
+  check('a pack size for a product already counted in ml keeps its stock and cost per ml',
+    jar.qty_on_hand === 1000 && jar.pack_cost_cents === 8000 && jar.reorder_level === 0.4,
+    `${jar.qty_on_hand} ml, ${jar.pack_cost_cents} per jar, reorder ${jar.reorder_level}`);
 
   /* 14. The payment report adds up to the cash statement */
   const allBooks = await apiGet('/reports/summary');

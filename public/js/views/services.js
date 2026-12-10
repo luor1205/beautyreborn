@@ -1,6 +1,6 @@
 import {
   api, el, card, pageHead, tile, money, prettyDate, dataTable, openForm, confirmDialog, toast,
-  reload, clientName, titleCase, paymentOptions, expiredNote, todayISO, rangeControl, query, sum, button, pill,
+  reload, clientName, titleCase, paymentOptions, expiredNote, plural, todayISO, rangeControl, query, sum, button, pill,
   fromCents, toCents,
 } from '../core.js';
 
@@ -32,7 +32,7 @@ function productsUsedField(products, initial) {
       const addRow = (value = {}) => {
         const select = el('select', {},
           el('option', { value: '' }, '— choose a product —'),
-          products.map((p) => el('option', { value: p.id }, `${p.name} (${p.unit})`)));
+          products.map((p) => el('option', { value: p.id }, `${p.name} (${plural(p.unit, 2)})`)));
         select.value = value.product_id ?? '';
         const qty = el('input', { type: 'number', step: '0.01', min: '0', value: value.qty ?? 1, style: 'max-width:88px' });
         const spec = { select, qty };
