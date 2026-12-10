@@ -7,7 +7,8 @@ All data lives in a single SQLite file you can copy, back up, or move at will.
 Nothing is sent anywhere.
 
 By default it listens on `127.0.0.1` only, so on your own computer it needs no
-login and no setup. Point it at the network (`BR_HOST=0.0.0.0`, or run the
+login and no setup. In that mode it only answers at `localhost` or `127.0.0.1`,
+so a website you visit cannot reach it under another name. Point it at the network (`BR_HOST=0.0.0.0`, or run the
 container) and a password becomes mandatory — see
 [Running on TrueNAS SCALE](#running-on-truenas-scale).
 

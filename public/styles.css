@@ -329,3 +329,5 @@ button[disabled] { opacity: 0.5; cursor: not-allowed; }
 /* Card codes read in capitals as typed; the hint text stays as written. */
 .code-input { text-transform: uppercase; }
 .code-input::placeholder { text-transform: none; }
+/* A hint or form note that needs a second look before saving. */
+.hint.hint-warning, .fieldset-note.note-warning { color: var(--critical); }

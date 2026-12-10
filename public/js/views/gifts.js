@@ -1,6 +1,6 @@
 import {
   api, el, card, pageHead, tile, money, prettyDate, dataTable, openForm, confirmDialog, toast,
-  reload, clientName, titleCase, paymentOptions, todayISO, daysBetween, sum, button, pill,
+  reload, clientName, titleCase, paymentOptions, moneyOptions, expiredNote, todayISO, daysBetween, sum, button, pill,
   fromCents, toCents,
 } from '../core.js';
 
@@ -32,7 +32,7 @@ async function giftForm(existing) {
       { name: 'issue_date', label: 'Issue date', type: 'date', required: true, span: 1 },
       { name: 'face_value_cents', label: 'Face value', type: 'money', required: true, span: 1, hint: 'What it can be spent on' },
       { name: 'amount_paid_cents', label: 'Amount paid', type: 'money', span: 1, hint: 'Lower than face value for a promotion' },
-      { name: 'payment_method', label: 'Paid by', type: 'select', span: 1, options: paymentOptions },
+      { name: 'payment_method', label: 'Paid by', type: 'select', span: 1, options: moneyOptions },
       { name: 'expires_on', label: 'Expires', type: 'date', span: 1, hint: 'Optional' },
       { type: 'note', label: 'Who it is for' },
       { name: 'purchaser_name', label: 'Purchaser name', type: 'text', span: 1 },
@@ -129,6 +129,7 @@ function redeemForm(g) {
     values: { redeem_date: todayISO(), amount_cents: g.balance_cents },
     submitLabel: 'Record redemption',
     fields: [
+      expiredNote(g) ? { type: 'note', label: expiredNote(g), warning: true } : null,
       { type: 'note', label: `Balance available: ${money(g.balance_cents)}. For a treatment, apply the card on the visit; for a product, use Sell on the Inventory page. Use this for anything else, such as a fee taken from the card: it counts as revenue on its own.` },
       { name: 'redeem_date', label: 'Date', type: 'date', required: true, span: 1 },
       { name: 'amount_cents', label: 'Amount redeemed', type: 'money', required: true, span: 1 },

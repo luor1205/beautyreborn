@@ -211,7 +211,7 @@ export function openForm({ title, fields, values = {}, submitLabel = 'Save', onS
     for (const f of fields) {
       if (!f) continue;
       if (f.type === 'note') {
-        grid.append(el('div', { class: 'fieldset-note' }, f.label));
+        grid.append(el('div', { class: f.warning ? 'fieldset-note note-warning' : 'fieldset-note' }, f.label));
         continue;
       }
       const { node, collect } = buildField(f, values);
@@ -382,6 +382,12 @@ export const clientName = (c) => `${c.first_name} ${c.last_name}`.trim();
 export const PAYMENT_METHODS = ['cash', 'card', 'check', 'venmo', 'zelle', 'gift_certificate', 'other'];
 
 export const paymentOptions = PAYMENT_METHODS.map((m) => ({ value: m, label: titleCase(m) }));
+/** Ways money actually changes hands: everything but a gift card. */
+export const moneyOptions = paymentOptions.filter((o) => o.value !== 'gift_certificate');
+
+/** A gift card past its expiry date can still be used; this says so. Empty otherwise. */
+export const expiredNote = (card) => (card?.expires_on && card.expires_on < todayISO()
+  ? `Expired ${prettyDate(card.expires_on)}. Check before accepting it.` : '');
 
 /** Re-run the current route so a view reflects data it just changed. */
 export const reload = () => window.dispatchEvent(new Event('br:refresh'));

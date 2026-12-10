@@ -1,6 +1,6 @@
 import {
   api, el, card, pageHead, tile, money, prettyDate, dataTable, openForm, confirmDialog,
-  toast, reload, clientName, titleCase, pill, button, todayISO, paymentOptions,
+  toast, reload, clientName, titleCase, pill, button, todayISO, paymentOptions, moneyOptions,
 } from '../core.js';
 
 const FIELDS = (values = {}) => [
@@ -68,7 +68,7 @@ function accountForm(client, type) {
       { name: 'amount_cents', label: spec.label, type: 'money', required: true, span: 1, hint: spec.hint },
       type === 'adjust'
         ? null
-        : { name: 'payment_method', label: type === 'deposit' ? 'Paid by' : 'Refunded by', type: 'select', span: 1, options: paymentOptions },
+        : { name: 'payment_method', label: type === 'deposit' ? 'Paid by' : 'Refunded by', type: 'select', span: 1, options: moneyOptions },
       { name: 'note', label: 'Note', type: 'text', required: type === 'adjust' },
     ].filter(Boolean),
     onSubmit: async (data) => {

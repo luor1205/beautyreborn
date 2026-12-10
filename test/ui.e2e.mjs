@@ -721,6 +721,41 @@ try {
   check('a stock movement from a visit cannot be deleted on its own',
     /Edit or delete the visit/.test(String(delUsed.error)) && stillThere, delUsed.error || JSON.stringify(delUsed));
 
+  /* 13d. A gift card is never money in; duplicates, bad dates, outside sites; expired cards */
+  const viaCard = await post('/account-tx', { client_id: rowan.id, tx_type: 'deposit', amount_cents: 5000, payment_method: 'gift_certificate', tx_date: '2026-10-15' });
+  check('pre-paid credit cannot be paid for with a gift card', /cannot pay for pre-paid credit/.test(String(viaCard.error)), viaCard.error || 'saved');
+  const cardViaCard = await post('/gift-certificates', { issue_date: '2026-10-15', face_value_cents: 5000, payment_method: 'gift_certificate' });
+  check('a gift card cannot be paid for with a gift card', /cannot pay for another gift card/.test(String(cardViaCard.error)), cardViaCard.error || 'saved');
+  const someType = (await apiGet('/service-types'))[0];
+  const dupType = await post('/service-types', { name: someType.name, default_price_cents: 1000 });
+  check('a duplicate service name gets a plain message', /service with that name already exists/.test(String(dupType.error)), dupType.error);
+  const dupCard = await post('/gift-certificates', { code: openCard.code, issue_date: '2026-10-15', face_value_cents: 1000, payment_method: 'card' });
+  check('a duplicate gift card code gets a plain message', /gift card with that code already exists/.test(String(dupCard.error)), dupCard.error);
+  const negType = await post('/service-types', { name: `Negative ${tag}`, default_price_cents: -5000 });
+  check('a negative standard price is refused', negType.error === 'Standard price cannot be negative', negType.error || 'saved');
+  const badDate = await post('/expenses', { expense_date: '2026-02-31', amount_cents: 100 });
+  check('an impossible date is refused', /not a real date/.test(String(badDate.error)), badDate.error || 'saved');
+  const { request } = await import('node:http');
+  const foreignHost = await new Promise((resolve) => {
+    const u = new URL(`${BASE}/api/clients`);
+    request({ host: u.hostname, port: u.port, path: u.pathname, headers: { Host: `rebind.example:${u.port}` } },
+      (r) => { r.resume(); resolve(r.statusCode); }).on('error', () => resolve('error')).end();
+  });
+  check('a request addressed to another site name is refused on loopback', foreignHost === 421, String(foreignHost));
+
+  const expired = await post('/gift-certificates', { code: `GC-OLD-${tag}`, issue_date: '2025-01-01', expires_on: '2026-01-01', face_value_cents: 3000, payment_method: 'card' });
+  await goto('#/services');
+  await click('Log a service');
+  await sleep(500);
+  await setField('Gift card', expired.code);
+  await sleep(200);
+  const expiredHint = await js(`(() => { const h = [...document.querySelectorAll('#modal-root label.field')]
+    .find(l => l.textContent.trim().startsWith('Gift card')).querySelector('.hint');
+    return { text: h.textContent, warn: h.classList.contains('hint-warning') }; })()`);
+  check('an expired gift card shows a warning on the visit form',
+    expiredHint.text.includes('Expired Jan 1, 2026') && expiredHint.warn, JSON.stringify(expiredHint));
+  await click('Close', 'document.getElementById("modal-root")');
+
   /* 14. The payment report adds up to the cash statement */
   const allBooks = await apiGet('/reports/summary');
   const allMethods = await apiGet('/reports/by-payment-method');

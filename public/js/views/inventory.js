@@ -1,6 +1,6 @@
 import {
   api, el, card, pageHead, tile, money, prettyDate, dataTable, openForm, confirmDialog, toast,
-  reload, titleCase, todayISO, rangeControl, query, sum, button, pill, clientName, paymentOptions,
+  reload, titleCase, todayISO, rangeControl, query, sum, button, pill, clientName, paymentOptions, expiredNote,
 } from '../core.js';
 
 const PRODUCT_FIELDS = (values = {}) => [
@@ -77,7 +77,7 @@ async function movementForm(product, type) {
       type === 'sale' && openCards.length ? {
         name: 'gift_certificate_id', label: 'Paid with gift card', type: 'select', span: 1,
         options: [{ value: '', label: '— none —' },
-          ...openCards.map((g) => ({ value: g.id, label: `${g.code} (${money(g.balance_cents)} left)` }))],
+          ...openCards.map((g) => ({ value: g.id, label: `${g.code} (${money(g.balance_cents)} left)${expiredNote(g) ? ' · EXPIRED' : ''}` }))],
       } : null,
       type === 'sale' && openCards.length ? {
         name: 'gift_applied_cents', label: 'Amount from gift card', type: 'money', span: 1,

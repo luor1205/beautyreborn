@@ -63,6 +63,12 @@ const date = (v, { required = false, field = 'date' } = {}) => {
     return null;
   }
   if (!DATE_RE.test(s)) throw bad(`${field} must be formatted YYYY-MM-DD`);
+  // The format alone lets 2026-02-31 through; a real date survives a round trip.
+  const [y, m, d] = s.split('-').map(Number);
+  const real = new Date(Date.UTC(y, m - 1, d));
+  if (real.getUTCFullYear() !== y || real.getUTCMonth() !== m - 1 || real.getUTCDate() !== d) {
+    throw bad(`${field} is not a real date: ${s}`);
+  }
   return s;
 };
 
@@ -298,7 +304,8 @@ api.post('/account-tx', h((req, res) => {
       clientId,
       type,
       amount,
-      type === 'deposit' || type === 'refund' ? str(b.payment_method, 'card').toLowerCase() : '',
+      type === 'deposit' ? moneyMethod(b.payment_method, 'pre-paid credit')
+        : type === 'refund' ? moneyMethod(b.payment_method, 'a refund') : '',
       str(b.note)
     );
   res.status(201).json(db.prepare(`SELECT * FROM (${ACCOUNT_LIST}) WHERE id = ?`).get(info.lastInsertRowid));
@@ -328,7 +335,7 @@ crud('/service-types', {
   parse: (b) => {
     const name = str(b.name);
     if (!name) throw bad('Service name is required');
-    const standard = int(b.default_price_cents);
+    const standard = cents(b.default_price_cents, 'Standard price');
     const packagePrice = int(b.package_price_cents);
     if (packagePrice < 0) throw bad('Package price cannot be negative');
     if (packagePrice > standard && standard > 0) {
@@ -373,6 +380,19 @@ const SERVICE_LIST = `
   LEFT JOIN service_types st ON st.id = s.service_type_id`;
 
 const PAYMENT_METHODS = new Set(['cash', 'card', 'check', 'venmo', 'zelle', 'gift_certificate', 'other']);
+
+/**
+ * How money actually changed hands, for selling a gift card, loading or
+ * refunding pre-paid credit. A gift card is not money here: paying with one
+ * would count the same value as received twice, once when the card was sold
+ * and again now, without taking anything off the card.
+ */
+function moneyMethod(v, what) {
+  const method = str(v, 'card').toLowerCase();
+  if (method === 'gift_certificate') throw bad(`A gift card cannot pay for ${what}. Choose how the money was paid.`);
+  if (!PAYMENT_METHODS.has(method)) throw bad(`Unknown payment method "${method}"`);
+  return method;
+}
 
 function parseService(b) {
   const method = str(b.payment_method, 'card').toLowerCase();
@@ -713,7 +733,7 @@ crud('/gift-certificates', {
       expires_on: date(b.expires_on, { field: 'expires_on' }),
       face_value_cents: face,
       amount_paid_cents: cents(b.amount_paid_cents, 'Amount paid', face),
-      payment_method: str(b.payment_method, 'card').toLowerCase(),
+      payment_method: moneyMethod(b.payment_method, 'another gift card'),
       purchaser_name: str(b.purchaser_name),
       purchaser_client_id: nullableId(b.purchaser_client_id),
       recipient_name: str(b.recipient_name),
@@ -1288,7 +1308,16 @@ api.get('/export/:what.csv', h((req, res) => {
 
 /* ------------------------------------------------------------- error handler */
 
+const DUPLICATES = {
+  'service_types.name': 'A service with that name already exists. Choose another name, or edit the existing one.',
+  'gift_certificates.code': 'A gift card with that code already exists. Choose another code, or leave it blank to generate one.',
+};
+
 api.use((err, _req, res, _next) => {
+  if (err.code === 'SQLITE_CONSTRAINT_UNIQUE') {
+    const column = String(err.message).split(': ')[1];
+    return res.status(409).json({ error: DUPLICATES[column] || 'That is already in use. Choose another value.' });
+  }
   const status = err.status || 500;
   if (status >= 500) console.error(err);
   res.status(status).json({ error: err.message || 'Server error' });

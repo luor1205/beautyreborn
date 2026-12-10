@@ -40,6 +40,19 @@ const app = express();
 app.set('trust proxy', process.env.BR_TRUST_PROXY === '1');
 app.disable('x-powered-by');
 
+/* On loopback with no password, any request that reaches the app is trusted. A
+   web page can still reach it by pointing its own domain at 127.0.0.1 (DNS
+   rebinding), but its requests then carry that domain in the Host header. So on
+   loopback only requests addressed to this machine by name are answered. */
+const LOCAL_HOSTS = new Set(['localhost', '127.0.0.1', '[::1]']);
+if (loopbackOnly) {
+  app.use((req, res, next) => {
+    const name = String(req.headers.host || '').replace(/:\d+$/, '').toLowerCase();
+    if (LOCAL_HOSTS.has(name)) return next();
+    res.status(421).type('text/plain').send('This app only answers at localhost or 127.0.0.1.');
+  });
+}
+
 app.use(express.json({ limit: '1mb' }));
 
 // Business data and auth state must never be answered from a cache.

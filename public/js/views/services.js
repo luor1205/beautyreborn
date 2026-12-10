@@ -1,6 +1,6 @@
 import {
   api, el, card, pageHead, tile, money, prettyDate, dataTable, openForm, confirmDialog, toast,
-  reload, clientName, titleCase, paymentOptions, todayISO, rangeControl, query, sum, button, pill,
+  reload, clientName, titleCase, paymentOptions, expiredNote, todayISO, rangeControl, query, sum, button, pill,
   fromCents, toCents,
 } from '../core.js';
 
@@ -188,7 +188,7 @@ function visitControls({ existing, gifts, types }) {
     const clientId = Number(field('client_id')?.value) || null;
     const theirs = (g) => clientId && (g.recipient_client_id === clientId || g.purchaser_client_id === clientId);
     const option = (g, whose) => el('option', { value: g.code },
-      `${money(cardAvailable(g))} left${g.recipient_name ? ` · for ${g.recipient_name}` : ''}${whose}`);
+      `${money(cardAvailable(g))} left${g.recipient_name ? ` · for ${g.recipient_name}` : ''}${whose}${expiredNote(g) ? ' · EXPIRED' : ''}`);
     giftList.replaceChildren(
       ...cardPool.filter(theirs).map((g) => option(g, " · this client's card")),
       ...cardPool.filter((g) => !theirs(g)).map((g) => option(g, '')));
@@ -238,11 +238,12 @@ function visitControls({ existing, gifts, types }) {
     const someoneElse = card && clientId && (card.recipient_client_id || card.purchaser_client_id)
       && card.recipient_client_id !== clientId && card.purchaser_client_id !== clientId;
     const unknownCode = !card && giftCode.value.trim();
+    giftHint.classList.toggle('hint-warning', !!(unknownCode || expiredNote(card) || someoneElse));
     giftHint.textContent = unknownCode
       ? 'No open gift card has that code.'
       : card && !gift && credit >= price && price > 0
         ? `${money(cardAvailable(card))} left on ${card.code}. Pre-paid credit already covers the price; enter an amount to use the card, and the credit drops to match.`
-      : card ? `${money(cardAvailable(card))} left on ${card.code}.${someoneElse
+      : card ? `${money(cardAvailable(card))} left on ${card.code}.${expiredNote(card) ? ` ${expiredNote(card)}` : ''}${someoneElse
         ? ` This card is ${card.recipient_name ? `for ${card.recipient_name}` : 'on file for another client'}, not this client.` : ''}`
       : '';
 
