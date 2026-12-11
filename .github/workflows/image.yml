@@ -1,0 +1,80 @@
+# Runs the UI tests on every push and pull request. On a push to main, once they
+# pass, builds the image and publishes it as ghcr.io/<owner>/beautyreborn with two
+# tags: latest, and sha-<commit> so any earlier version can be rolled back to.
+name: Test and publish image
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      BR_DATA_DIR: ${{ runner.temp }}/br-data
+      BR_PORT: '4000'
+      BR_RECEIPT_READER: fake
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - name: Seed demo data
+        run: node src/seed.js
+      - name: Start the app
+        run: |
+          nohup node src/server.js > "$RUNNER_TEMP/server.log" 2>&1 &
+          for i in $(seq 30); do curl -sf -o /dev/null http://127.0.0.1:4000/ && exit 0; sleep 1; done
+          cat "$RUNNER_TEMP/server.log"; exit 1
+      - name: UI tests
+        run: |
+          test -x /usr/bin/google-chrome || { echo 'Chrome missing on runner'; exit 1; }
+          npm run test:ui
+      - name: Server log
+        if: failure()
+        run: cat "$RUNNER_TEMP/server.log"
+
+  publish:
+    needs: test
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ghcr.io/${{ github.repository_owner }}/beautyreborn
+          tags: |
+            type=raw,value=latest
+            type=sha,format=short
+      - uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: linux/amd64
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max

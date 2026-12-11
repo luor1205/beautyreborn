@@ -182,7 +182,9 @@ expenses are on the Accounting and Setup pages, for a spreadsheet or an accounta
 ## Running on TrueNAS SCALE
 
 Tested approach for SCALE 24.10 (Electric Eel) and newer, where apps are Docker
-Compose. You need SSH or Shell access to the NAS once, to build the image.
+Compose. The image is built by GitHub from this repo on every push to `main`
+(after the UI tests pass) and published as `ghcr.io/luor1205/beautyreborn`, so
+nothing is built on the NAS.
 
 ### 1. Create a dataset for the data
 
@@ -201,30 +203,17 @@ you so explicitly rather than failing mysteriously.
 It must be a **local ZFS dataset**, not an NFS or SMB share. SQLite needs real file
 locking and network filesystems do not provide it reliably.
 
-### 2. Copy the source onto the NAS and build the image
-
-```bash
-# from your Mac
-scp -r /Users/bryanluo/beautyreborn root@truenas.local:/mnt/POOL/apps/beautyreborn/src-build
-
-# on the NAS
-cd /mnt/POOL/apps/beautyreborn/src-build
-docker build -t beautyreborn:1 .
-```
-
-The build compiles `better-sqlite3` against the image's Node, which is why it is
-built on the NAS rather than copied from your Mac — a macOS binary will not run in
-a Linux container. The build folder is only needed at build time; you can delete it
-afterwards, or keep it to rebuild after changes.
-
-### 3. Install it as a Custom App
+### 2. Install it as a Custom App
 
 **Apps → Discover Apps → Custom App → Install via YAML**, then paste the contents
 of `docker-compose.yml` from this repo with `POOL` replaced by your pool name. It
-sets `restart: unless-stopped`, a read-only root filesystem, `no-new-privileges`,
-and a healthcheck.
+pulls `ghcr.io/luor1205/beautyreborn:latest` and sets `restart: unless-stopped`, a
+read-only root filesystem, `no-new-privileges`, and a healthcheck.
 
-### 4. Set the password
+Your database, receipt photos, password and API key stay on the NAS: none of them
+are in the repo or the image.
+
+### 3. Set the password
 
 Open `http://truenas.local:4000` (or your NAS's IP). Because it is now reachable
 over the network, the first screen asks you to create a password — until you do,
@@ -242,6 +231,26 @@ Forgotten it later? From the NAS shell:
 ```bash
 docker exec -it beautyreborn node src/set-password.js 'a new password'
 ```
+
+### Updating
+
+1. Push to `main` and wait for **Actions → Test and publish image** on GitHub to go
+   green (a few minutes). If the tests fail, nothing is published.
+2. Snapshot the dataset, so a bad update can be undone (a new version may change
+   the database):
+   ```bash
+   zfs snapshot POOL/apps/beautyreborn@pre-$(date +%F-%H%M)
+   ```
+3. **Apps → beautyreborn → Edit**, tick the option to pull the latest image, and
+   save. A plain *Restart* keeps the old image.
+
+**Rolling back.** Each build is also tagged `sha-<commit>` (listed under the
+repo's **Packages**). Roll the dataset back to the snapshot, then set `image:` to
+that tag, e.g. `ghcr.io/luor1205/beautyreborn:sha-1a2b3c4`, and save. Set it back
+to `:latest` to follow updates again.
+
+**Building it yourself instead.** `docker build -t beautyreborn:1 .` in a clone of
+this repo on the NAS, then set `image: beautyreborn:1`.
 
 ### After an upgrade
 
@@ -337,6 +346,9 @@ service reduces that card's balance, that product used in a treatment comes off 
 shelf at cost, and that over-applying a gift card is refused with a readable message.
 Skipped automatically if Chrome is not installed.
 
+GitHub runs the same tests on every push and pull request, and publishes the image
+only when they pass (`.github/workflows/image.yml`).
+
 ## Layout
 
 ```
@@ -347,4 +359,5 @@ src/server.js   express app, loopback-only by default
 public/js/      the interface: core.js (shared widgets), chart.js, views/
 Dockerfile      two-stage build; better-sqlite3 compiled against the runtime Node
 docker-compose.yml  ready to paste into a TrueNAS SCALE Custom App
+.github/workflows/image.yml  tests, then builds and publishes the image to ghcr.io
 ```

@@ -37,7 +37,10 @@ const PASSWORD = process.env.BR_TEST_PASSWORD || 'test-password-1234';
 const PORT = 9335;
 const chrome = spawn(CHROME, [
   '--headless=new', '--disable-gpu', `--remote-debugging-port=${PORT}`,
-  `--user-data-dir=${mkdtempSync(join(tmpdir(), 'br-ui-'))}`, 'about:blank',
+  `--user-data-dir=${mkdtempSync(join(tmpdir(), 'br-ui-'))}`,
+  // CI runners restrict the user namespaces Chrome's sandbox needs.
+  ...(process.env.CI ? ['--no-sandbox'] : []),
+  'about:blank',
 ], { stdio: 'ignore' });
 
 let ws, id = 0;
