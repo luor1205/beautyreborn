@@ -906,6 +906,56 @@ try {
       + `serum ${serumGone?.qty_on_hand}; photo ${await js(`fetch('/api/receipt-photos/${photo.id}').then(r => r.status)`)}; `
       + `expenses ${(await apiGet('/expenses')).filter((e) => e.purchase_order_id === order?.id).length}`);
 
+  /* 13g. Filling an order from a receipt photo (the test server runs a stand-in reader) */
+  const reader = await apiGet('/receipt-reader');
+  await goto('#/inventory');
+  await click('Receive an order');
+  await sleep(900);
+  if (!reader.available) {
+    check('without a reader the order form says how to set one up',
+      await js(`document.querySelector('#modal-root').textContent.includes('set up receipt reading')`));
+  } else {
+    await js(`(() => {
+      const bytes = Uint8Array.from(atob('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII='), c => c.charCodeAt(0));
+      const dt = new DataTransfer();
+      dt.items.add(new File([bytes], 'receipt.png', { type: 'image/png' }));
+      const picker = document.querySelector('#modal-root input[type=file]');
+      picker.files = dt.files;
+      picker.dispatchEvent(new Event('change'));
+    })()`);
+    await sleep(2500);
+    const filled = await js(`(() => {
+      const m = document.getElementById('modal-root');
+      const lines = [...m.querySelectorAll('.order-line')];
+      const box = lines[1]?.querySelector('.order-new-product');
+      return {
+        supplier: m.querySelector('[name=supplier]').value,
+        reference: m.querySelector('[name=reference]').value,
+        date: m.querySelector('[name=order_date]').value,
+        lines: lines.length,
+        firstInfo: lines[0]?.querySelector('.hint').textContent,
+        newBox: box && !box.hidden ? [...box.querySelectorAll('input')].slice(0, 3).map(i => i.value).join('/') : 'hidden',
+        check: m.querySelector('.order-block > .hint:last-child').textContent,
+        note: [...m.querySelectorAll('.hint.hint-warning')].map(n => n.textContent).join(' '),
+      };
+    })()`);
+    check('a receipt photo fills in the supplier, number and date', filled.supplier === 'Sample Supply Co'
+      && filled.reference === 'INV-0001' && filled.date === '2026-11-02', JSON.stringify(filled).slice(0, 160));
+    check('lines read off the receipt match existing products and describe new ones',
+      filled.lines === 3 && !/New product/.test(filled.firstInfo) && filled.newBox === 'jar/50/ml',
+      `${filled.lines} lines; "${filled.firstInfo}"; new ${filled.newBox}`);
+    check('the read order is checked against the receipt total and flagged for review',
+      /Matches/.test(filled.check) && /Check each line/.test(filled.note), `${filled.check} | ${filled.note}`);
+    await click('Receive order', 'document.getElementById("modal-root")');
+    await sleep(1200);
+    const readOrder = (await apiGet('/orders?from=2000-01-01&to=2100-01-01')).find((o) => o.reference === 'INV-0001');
+    check('an order filled from a photo saves with its photo', readOrder?.total_cents === 11825 && readOrder?.photo_count === 1,
+      (await modalError()) || JSON.stringify(readOrder || {}).slice(0, 120));
+    if (readOrder) await js(`fetch('/api/orders/${readOrder.id}', { method: 'DELETE' }).then(r => r.json())`);
+    const eye = (await apiGet('/products')).find((p) => p.name === 'Peptide Eye Cream 50ml');
+    if (eye) await js(`fetch('/api/products/${eye.id}', { method: 'DELETE' }).then(r => r.json())`);
+  }
+
   /* 14. The payment report adds up to the cash statement */
   const allBooks = await apiGet('/reports/summary');
   const allMethods = await apiGet('/reports/by-payment-method');

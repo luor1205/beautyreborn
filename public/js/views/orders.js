@@ -54,10 +54,11 @@ function linesBlock(products, existing) {
     const price = moneyBox(line.line_cents);
     const info = el('div', { class: 'hint' });
     // Shown only for a name that is not a product yet.
+    const d = line.new_product || {};
     const np = {
-      pack_name: el('input', { type: 'text', placeholder: 'bottle, box, jar' }),
-      pack_size: el('input', { type: 'number', step: 'any', min: '0', value: 1 }),
-      unit: el('input', { type: 'text', placeholder: 'ml, piece' }),
+      pack_name: el('input', { type: 'text', placeholder: 'bottle, box, jar', value: d.pack_name || '' }),
+      pack_size: el('input', { type: 'number', step: 'any', min: '0', value: d.pack_size || 1 }),
+      unit: el('input', { type: 'text', placeholder: 'ml, piece', value: d.unit || '' }),
       pack_price: moneyBox(0),
       category: el('input', { type: 'text', placeholder: 'Serum, mask…' }),
     };
@@ -173,8 +174,35 @@ function linesBlock(products, existing) {
   block.addEventListener('change', recalc);
   recalc();
 
+  const setMoney = (box, cents) => { box.input.value = cents ? fromCents(cents) : ''; };
+
+  /** Replaces the lines and totals with what was read off a receipt. */
+  function fill(reading) {
+    const byId = new Map(products.map((p) => [p.id, p]));
+    for (const r of rows.splice(0)) r.node.remove();
+    for (const l of reading.lines) {
+      const known = l.kind === 'stock' && byId.get(l.product_id);
+      if (l.kind === 'expense') add(expenseRow({ description: l.description, line_cents: l.line_total_cents }));
+      else {
+        add(stockRow({
+          product_name: known ? known.name : l.description,
+          packs: l.quantity || 1,
+          line_cents: l.line_total_cents,
+          new_product: known ? null : { pack_name: l.pack_name, pack_size: l.pack_size || 1, unit: l.unit },
+        }));
+      }
+    }
+    if (!rows.length) add(stockRow());
+    setMoney(discount, reading.discount_cents);
+    setMoney(tax, reading.tax_cents);
+    setMoney(shipping, reading.shipping_cents);
+    setMoney(receiptTotal, reading.total_cents);
+    recalc();
+  }
+
   return {
     node: block,
+    fill,
     collect: () => ({
       lines: rows.map((r) => r.collect()),
       discount_cents: toCents(discount.input.value),
@@ -185,11 +213,54 @@ function linesBlock(products, existing) {
   };
 }
 
-/** Photos or PDFs of the receipt: uploaded as soon as they are chosen, kept with the order on save. */
-function photosBlock(existing) {
+/** A phone photo shrunk to at most 2400 px as a JPEG: still sharp enough to read, a fraction of the size. */
+async function shrink(file) {
+  if (!/^image\/(jpeg|png|webp)$/.test(file.type)) return file;
+  try {
+    const bitmap = await createImageBitmap(file);
+    const scale = Math.min(1, 2400 / Math.max(bitmap.width, bitmap.height));
+    if (scale === 1 && file.size < 1.5e6) return file;
+    const canvas = el('canvas', { width: Math.round(bitmap.width * scale), height: Math.round(bitmap.height * scale) });
+    canvas.getContext('2d').drawImage(bitmap, 0, 0, canvas.width, canvas.height);
+    const blob = await new Promise((resolve) => canvas.toBlob(resolve, 'image/jpeg', 0.85));
+    return blob && blob.size < file.size ? blob : file;
+  } catch {
+    return file;
+  }
+}
+
+const READABLE = /^(image\/(jpeg|png|webp|gif)|application\/pdf)$/;
+
+/**
+ * Photos or PDFs of the receipt: uploaded as soon as they are chosen, kept with
+ * the order on save. With a receipt reader set up, each can fill in the order.
+ */
+function photosBlock(existing, { canRead, onRead }) {
   const photos = [...(existing?.photos || [])];
   const list = el('div', { class: 'order-photos' });
   const status = el('span', { class: 'hint' });
+  const readNote = el('div', { class: 'hint' });
+  let reading = false;
+
+  async function read(photo) {
+    if (reading) return;
+    reading = true;
+    readNote.className = 'hint';
+    readNote.textContent = 'Reading the receipt… this takes up to a minute.';
+    list.querySelectorAll('button').forEach((b) => { b.disabled = true; });
+    try {
+      const result = await api(`/receipt-photos/${photo.id}/read`, { method: 'POST' });
+      onRead(result);
+      readNote.className = 'hint hint-warning';
+      readNote.textContent = `Filled in from the receipt. Check each line, quantity and price against it before receiving.${result.notes ? ` Note: ${result.notes}` : ''}`;
+    } catch (err) {
+      readNote.className = 'hint hint-warning';
+      readNote.textContent = err.message;
+    } finally {
+      reading = false;
+      list.querySelectorAll('button').forEach((b) => { b.disabled = false; });
+    }
+  }
   const picker = el('input', { type: 'file', accept: 'image/*,application/pdf', multiple: true, hidden: true });
 
   const draw = () => list.replaceChildren(...photos.map((p) => {
@@ -199,6 +270,7 @@ function photosBlock(existing) {
       : el('span', { class: 'order-photo-file' }, p.mime === 'application/pdf' ? 'PDF' : 'Photo');
     return el('div', { class: 'order-photo' },
       el('a', { href: url, target: '_blank', rel: 'noopener', title: 'Open full size' }, preview),
+      canRead && READABLE.test(p.mime) ? el('button', { class: 'sm', type: 'button', onclick: () => read(p) }, 'Read this receipt') : null,
       el('button', {
         class: 'ghost sm', type: 'button',
         onclick: () => {
@@ -217,13 +289,16 @@ function photosBlock(existing) {
     for (const [i, file] of files.entries()) {
       status.textContent = `Uploading ${i + 1} of ${files.length}…`;
       try {
+        const body = await shrink(file);
         const res = await fetch('/api/receipt-photos', {
-          method: 'POST', headers: { 'Content-Type': file.type || 'application/octet-stream' }, body: file,
+          method: 'POST', headers: { 'Content-Type': body.type || 'application/octet-stream' }, body,
         });
         const data = await res.json().catch(() => ({}));
         if (!res.ok) throw new Error(data.error || `Upload failed (${res.status})`);
         photos.push(data);
         draw();
+        // One new readable receipt on an order with nothing entered yet: read it straight away.
+        if (canRead && files.length === 1 && READABLE.test(data.mime) && onRead.isBlank()) read(data);
       } catch (err) {
         toast(`${file.name}: ${err.message}`, 'err');
       }
@@ -237,16 +312,33 @@ function photosBlock(existing) {
       list,
       el('div', { style: 'display:flex;gap:8px;align-items:center' },
         el('button', { class: 'ghost sm', type: 'button', onclick: () => picker.click() }, '+ Add a photo or PDF'), status),
+      readNote,
+      canRead ? null : el('div', { class: 'hint' },
+        'To fill in an order from its receipt photo automatically, set up receipt reading (see the README).'),
       picker),
     collect: () => ({ photo_ids: photos.map((p) => p.id) }),
   };
 }
 
 export async function orderForm(existingId) {
-  const [products, existing] = await Promise.all([
+  const [products, existing, reader] = await Promise.all([
     api('/products'),
     existingId ? api(`/orders/${existingId}`) : null,
+    api('/receipt-reader').catch(() => ({ available: false })),
   ]);
+  let lines = null;
+  const modalInput = (name) => document.querySelector(`#modal-root [name="${name}"]`);
+  const onRead = (reading) => {
+    // The header only where it is still empty or untouched; the lines always.
+    const supplier = modalInput('supplier');
+    if (reading.supplier && !supplier.value.trim()) supplier.value = reading.supplier;
+    const reference = modalInput('reference');
+    if (reading.reference && !reference.value.trim()) reference.value = reading.reference;
+    if (/^\d{4}-\d{2}-\d{2}$/.test(reading.order_date) && !existing) modalInput('order_date').value = reading.order_date;
+    lines.fill(reading);
+    supplier.dispatchEvent(new Event('input', { bubbles: true }));
+  };
+  onRead.isBlank = () => !lines.collect().lines.some((l) => l.line_cents || l.product_id || l.new_product?.name || l.description);
   const suppliers = [...new Set(products.map((p) => p.supplier).filter(Boolean))].sort();
 
   openForm({
@@ -267,19 +359,19 @@ export async function orderForm(existingId) {
       { name: 'reference', label: 'Order or receipt #', type: 'text', span: 1 },
       { name: 'payment_method', label: 'Paid by', type: 'select', span: 1, options: moneyOptions },
       {
-        name: 'lines', type: 'custom',
+        name: 'photos', type: 'custom',
         render(wrap) {
-          const block = linesBlock(products, existing);
+          const block = photosBlock(existing, { canRead: reader.available, onRead });
           wrap.append(block.node);
           return block.collect;
         },
       },
       {
-        name: 'photos', type: 'custom',
+        name: 'lines', type: 'custom',
         render(wrap) {
-          const block = photosBlock(existing);
-          wrap.append(block.node);
-          return block.collect;
+          lines = linesBlock(products, existing);
+          wrap.append(lines.node);
+          return lines.collect;
         },
       },
       { name: 'note', label: 'Note', type: 'text' },

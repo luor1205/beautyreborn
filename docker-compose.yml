@@ -21,6 +21,9 @@ services:
       # app is ever reached without Cloudflare in front, or a visitor could fake
       # their address. Use 1 instead behind any other reverse proxy.
       BR_TRUST_PROXY: cloudflare
+      # Optional: reads receipt photos into orders. See README, "Reading receipts
+      # automatically". Leave it commented out to keep that off.
+      # ANTHROPIC_API_KEY: sk-ant-...
 
     # The image runs as the unprivileged `node` user, uid 1000. The dataset below
     # has to be writable by that uid — see the chown step in the README.

@@ -1,8 +1,9 @@
 import express from 'express';
 import { randomBytes } from 'node:crypto';
-import { mkdirSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import db, { dataDir } from './db.js';
+import { readReceipt, readerAvailable } from './receipt-reader.js';
 
 export const api = express.Router();
 
@@ -1229,6 +1230,21 @@ api.get('/receipt-photos/:id', (req, res, next) => {
   if (!photo) return next(new HttpError(404, 'Photo not found'));
   res.type(photo.mime).set('Cache-Control', 'private, no-cache')
     .sendFile(join(receiptsDir, photo.filename), (err) => err && next(new HttpError(404, 'Photo file is missing')));
+});
+
+/** Whether receipts can be read automatically, so the form knows whether to offer it. */
+api.get('/receipt-reader', h(() => ({ available: readerAvailable() })));
+
+/** Reads a stored photo or PDF and returns what is on it, for the order form to fill in. Saves nothing. */
+api.post('/receipt-photos/:id/read', async (req, res, next) => {
+  try {
+    const photo = db.prepare(`SELECT * FROM receipt_photos WHERE id = ?`).get(int(req.params.id));
+    if (!photo) throw new HttpError(404, 'Photo not found');
+    const products = db.prepare(`SELECT id, name, unit, pack_name, pack_size FROM products WHERE active = 1 ORDER BY name`).all();
+    res.json(await readReceipt(readFileSync(join(receiptsDir, photo.filename)), photo.mime, products));
+  } catch (err) {
+    next(err);
+  }
 });
 
 /** Only a photo not yet part of a saved order; an order's photos change by saving the order. */

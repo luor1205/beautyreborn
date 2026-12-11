@@ -50,7 +50,8 @@ real records. To start over for real, delete the `data/` folder.
    so every product's cost includes its share. The form checks the lines
    against the receipt total, and you can attach photos or a PDF of the
    receipt. Editing or deleting the order later updates the stock, costs and
-   expenses to match.
+   expenses to match. With receipt reading set up, adding a photo fills the
+   order in for you to check.
 3. **Clients → New client** — or add them as you go.
 
 If you sell packages, set a *package price* on each service in step 1 — that's the
@@ -157,7 +158,9 @@ editing or deleting that visit.
 ## Your data
 
 Everything is in `data/beautyreborn.db`, plus any receipt photos in `data/receipts/`.
-Nothing is sent anywhere.
+Nothing is sent anywhere, with one exception you choose to use: when you press
+*Read this receipt*, that one photo or PDF, with your product names, goes to Anthropic's
+API to be read (see [Reading receipts automatically](#reading-receipts-automatically)).
 
 ```bash
 npm run backup     # timestamped copy into data/backups/
@@ -283,7 +286,34 @@ accepted, but the password travels in the clear on your network, so:
 | `BR_HOST` | `127.0.0.1` | Set to `0.0.0.0` to let other devices reach it. Doing so makes a password mandatory |
 | `BR_DATA_DIR` | `./data` | Where the database lives |
 | `BR_PASSWORD` | — | Sets the owner password on first start if none exists. Never overwrites an existing one |
+| `ANTHROPIC_API_KEY` | — | Turns on reading receipt photos into orders. See [Reading receipts automatically](#reading-receipts-automatically) |
 | `BR_TRUST_PROXY` | `0` | `1` behind a reverse proxy (the visitor's address is the one that proxy adds to `X-Forwarded-For`); `cloudflare` behind Cloudflare Tunnel (from `CF-Connecting-IP`) |
+
+## Reading receipts automatically
+
+Adding a photo or PDF of a receipt to an order can fill the order in: supplier,
+date, number, each line matched to your products (or described as a new one),
+discount, tax, shipping and total. Nothing is saved until you have checked it and
+pressed *Receive order*, and the total check still applies.
+
+It uses Claude (`claude-opus-5-5`) through Anthropic's API, which needs an API key:
+
+1. Create a key at console.anthropic.com → API keys (add a little credit under
+   Billing). A receipt costs a few cents to read.
+2. Give it to the app as `ANTHROPIC_API_KEY`. On TrueNAS, add it under the app's
+   `environment:` (Apps → beautyreborn → Edit), then redeploy:
+   ```yaml
+   ANTHROPIC_API_KEY: sk-ant-...
+   ```
+   Running it directly: `ANTHROPIC_API_KEY=sk-ant-... npm start`.
+
+Without a key, everything else works as before and the order form says reading is
+not set up. Photos are shrunk to at most 2400 px in the browser before upload, which
+keeps them readable and small. Only JPEG, PNG, WebP, GIF and PDF can be read; on an
+iPhone, the photo picker converts HEIC to JPEG for you.
+
+The photo and your active product names are sent to Anthropic with each reading.
+Under Anthropic's commercial terms, API data is not used to train models.
 
 ## Tests
 
@@ -292,7 +322,9 @@ npm run test:ui                                   # against a local instance
 BR_URL=http://truenas.local:4000 npm run test:ui  # against the container
 ```
 
-Needs the app running and demo data seeded.
+Needs the app running and demo data seeded. Start the app with `BR_RECEIPT_READER=fake`
+to test filling an order from a photo without calling the API (it returns a made-up
+receipt).
 
 Drives the real interface in headless Chrome: fills in each form, submits it, and
 checks the server recorded what it should — including that applying a gift card to a
