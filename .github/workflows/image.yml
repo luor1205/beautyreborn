@@ -21,7 +21,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     env:
-      BR_DATA_DIR: ${{ runner.temp }}/br-data
+      BR_DATA_DIR: /tmp/br-data
       BR_PORT: '4000'
       BR_RECEIPT_READER: fake
     steps:
