@@ -1000,6 +1000,46 @@ try {
     if (eye) await js(`fetch('/api/products/${eye.id}', { method: 'DELETE' }).then(r => r.json())`);
   }
 
+  /* 13j. Old receipts and orders entered twice */
+  const dupTag = Date.now().toString(36).toUpperCase();
+  const firstCopy = await js(`fetch('/api/orders', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({
+    order_date: '2024-11-28', supplier: 'Twice Supply ${dupTag}', reference: 'R-${dupTag}', payment_method: 'card',
+    lines: [{ kind: 'expense', description: 'Gloves', category: 'Supplies', line_cents: 2000 }],
+    discount_cents: 0, tax_cents: 0, shipping_cents: 0, total_cents: 2000 }) }).then(r => r.json())`);
+  await js(`sessionStorage.removeItem('br-range-orders')`);
+  await goto('#/inventory');
+  await click('Receive an order');
+  await sleep(900);
+  await setField('Date', '2024-11-28');
+  const dateNote = await js(`document.querySelector('#modal-root [name=order_date]').closest('label, .field').querySelector('.order-header-note')`
+    + `?.hidden === false ? document.querySelector('#modal-root [name=order_date]').closest('label, .field').querySelector('.order-header-note').textContent : ''`);
+  check('a receipt dated long ago says so under the date', /over a year ago/.test(dateNote), dateNote);
+  await setField('Supplier', `twice supply ${dupTag}`);
+  await setField('Order or receipt #', `R-${dupTag}`);
+  const refNote = await js(`(() => { const n = document.querySelector('#modal-root [name=reference]').closest('label, .field').querySelector('.order-header-note');
+    return n && !n.hidden ? n.textContent : ''; })()`);
+  check('an order number already entered for that supplier is flagged before saving', /Already entered/.test(refNote), refNote);
+  await fillLine(0, ['Gloves', '1', '20.00']);
+  await click('Receive order', 'document.getElementById("modal-root")');
+  await sleep(900);
+  const dupError = await modalError();
+  check('the same supplier order cannot be received twice', /already entered/.test(dupError || ''), dupError || 'no error');
+  // A different number, still dated 2024: saves, and the list (this year by default) widens to show it.
+  await setField('Order or receipt #', `R2-${dupTag}`);
+  await js(`[...document.querySelectorAll('#modal-root .order-line')].forEach((l, i) => i === 0
+    && l.querySelector('button.link').click())`);
+  await sleep(200);
+  await click('Receive order', 'document.getElementById("modal-root")');
+  await sleep(1300);
+  const listed = await js(`[...document.querySelectorAll('.card')].find(c => c.textContent.includes('Supplier orders'))?.textContent.includes('R2-${dupTag}')`);
+  check('an order dated before this year still shows in Supplier orders after saving',
+    !(await modalOpen()) && listed, (await modalError()) || `listed: ${listed}`);
+  for (const o of (await apiGet('/orders?from=1900-01-01&to=2999-12-31')).filter((o) => o.reference.endsWith(dupTag))) {
+    await js(`fetch('/api/orders/${o.id}', { method: 'DELETE' }).then(r => r.json())`);
+  }
+  if (!firstCopy?.id) check('setting up the duplicate test order', false, JSON.stringify(firstCopy).slice(0, 120));
+  await js(`sessionStorage.removeItem('br-range-orders')`);
+
   /* 13h. Log a service from the dashboard opens the form right there */
   await goto('#/dashboard');
   await click('Log a service');

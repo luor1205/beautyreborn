@@ -369,10 +369,11 @@ function photosBlock(existing, { canRead, onRead }) {
 }
 
 export async function orderForm(existingId) {
-  const [products, existing, reader] = await Promise.all([
+  const [products, existing, reader, allOrders] = await Promise.all([
     api('/products'),
     existingId ? api(`/orders/${existingId}`) : null,
     api('/receipt-reader').catch(() => ({ available: false })),
+    api(`/orders?${query(ALL_TIME)}`).catch(() => []),
   ]);
   let lines = null;
   const modalInput = (name) => document.querySelector(`#modal-root [name="${name}"]`);
@@ -385,6 +386,7 @@ export async function orderForm(existingId) {
     if (/^\d{4}-\d{2}-\d{2}$/.test(reading.order_date) && !existing) modalInput('order_date').value = reading.order_date;
     lines.fill(reading);
     supplier.dispatchEvent(new Event('input', { bubbles: true }));
+    modalInput('order_date').dispatchEvent(new Event('change', { bubbles: true }));
   };
   onRead.busy = (on) => lines.node.classList.toggle('is-reading', on);
   onRead.isBlank = () => !lines.collect().lines.some((l) => l.line_cents || l.product_id || l.new_product?.name || l.description);
@@ -427,10 +429,70 @@ export async function orderForm(existingId) {
     ],
     onSubmit: async (data) => {
       const saved = await api(existing ? `/orders/${existing.id}` : '/orders', { method: existing ? 'PUT' : 'POST', body: data });
-      toast(`${existing ? 'Saved' : 'Received'} order${saved.reference ? ` ${saved.reference}` : ''}: ${money(saved.total_cents)}`);
+      const widened = showInOrdersList(saved.order_date);
+      toast(`${existing ? 'Saved' : 'Received'} order${saved.reference ? ` ${saved.reference}` : ''}: ${money(saved.total_cents)}`
+        + (widened ? `, dated ${prettyDate(saved.order_date)}. Supplier orders now shows all dates.` : ''));
       reload();
     },
   });
+  watchHeader(existing, allOrders);
+}
+
+const ALL_TIME = { from: '1900-01-01', to: '2999-12-31' };
+
+/** A note under a field of the open form, created on first use. */
+function noteUnder(input) {
+  const wrap = input.closest('label, .field') || input.parentElement;
+  let note = wrap.querySelector(':scope > .order-header-note');
+  if (!note) {
+    note = el('div', { class: 'hint hint-warning order-header-note', hidden: true });
+    wrap.append(note);
+  }
+  return note;
+}
+
+/**
+ * Says when the date is far from today (a receipt from last year lands in last
+ * year's books) and when the order number is already entered for that supplier.
+ */
+function watchHeader(existing, allOrders) {
+  const input = (name) => document.querySelector(`#modal-root [name="${name}"]`);
+  const date = input('order_date'), supplier = input('supplier'), reference = input('reference');
+  if (!date || !supplier || !reference) return;
+  const dateNote = noteUnder(date), refNote = noteUnder(reference);
+  const update = () => {
+    const days = Math.round((new Date(`${todayISO()}T00:00`) - new Date(`${date.value}T00:00`)) / 86400000);
+    dateNote.hidden = !date.value || (days <= 60 && days >= 0);
+    if (!dateNote.hidden) {
+      dateNote.textContent = days < 0
+        ? `This date is in the future (${prettyDate(date.value)}). Check it against the receipt.`
+        : `Dated ${prettyDate(date.value)}, ${days > 365 ? 'over a year' : `${days} days`} ago. The stock and expenses are recorded on this date; check it against the receipt.`;
+    }
+    const ref = reference.value.trim().toLowerCase(), sup = supplier.value.trim().toLowerCase();
+    const twin = ref && allOrders.find((o) => o.id !== existing?.id
+      && (o.reference || '').trim().toLowerCase() === ref && (o.supplier || '').trim().toLowerCase() === sup);
+    refNote.hidden = !twin;
+    if (twin) {
+      refNote.textContent = `Already entered: order ${twin.reference}${twin.supplier ? ` from ${twin.supplier}` : ''}, `
+        + `${prettyDate(twin.order_date)}, ${money(twin.total_cents)}. It cannot be received twice; open it under Supplier orders to change it.`;
+    }
+  };
+  for (const i of [date, supplier, reference]) {
+    i.addEventListener('input', update);
+    i.addEventListener('change', update);
+  }
+  update();
+}
+
+/** Widens the Supplier orders list when a saved order falls outside its dates; true if it did. */
+function showInOrdersList(orderDate) {
+  const key = 'br-range-orders';
+  const saved = JSON.parse(sessionStorage.getItem(key) || 'null');
+  const from = saved ? saved.from : `${todayISO().slice(0, 4)}-01-01`;
+  const to = saved ? saved.to : todayISO();
+  if ((!from || orderDate >= from) && (!to || orderDate <= to)) return false;
+  sessionStorage.setItem(key, JSON.stringify({ from: '', to: '', preset: 'all' }));
+  return true;
 }
 
 /** The orders card on the Inventory page. */

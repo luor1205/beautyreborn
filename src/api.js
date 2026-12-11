@@ -1182,8 +1182,22 @@ api.get('/orders', h((req) => {
 
 api.get('/orders/:id', h((req) => orderDetail(int(req.params.id))));
 
+/** The same supplier's order number entered twice would count its stock and expenses twice. */
+function refuseDuplicateOrder(o, exceptId = 0) {
+  if (!o.reference) return;
+  const twin = db.prepare(
+    `SELECT order_date, total_cents FROM purchase_orders
+     WHERE lower(trim(reference)) = lower(?) AND lower(trim(supplier)) = lower(?) AND id != ?`
+  ).get(o.reference.trim(), o.supplier.trim(), exceptId);
+  if (twin) {
+    throw bad(`Order ${o.reference}${o.supplier ? ` from ${o.supplier}` : ''} is already entered (dated ${twin.order_date}, `
+      + `$${(twin.total_cents / 100).toFixed(2)}). Open it under Supplier orders to change it, rather than entering it again.`);
+  }
+}
+
 api.post('/orders', h((req, res) => {
   const parsed = parseOrder(req.body || {});
+  refuseDuplicateOrder(parsed.order);
   const id = db.transaction(() => {
     const o = parsed.order;
     const orderId = db.prepare(
@@ -1200,6 +1214,7 @@ api.post('/orders', h((req, res) => {
 api.put('/orders/:id', h((req) => {
   const id = int(req.params.id);
   const parsed = parseOrder(req.body || {});
+  refuseDuplicateOrder(parsed.order, id);
   db.transaction(() => {
     const o = parsed.order;
     const info = db.prepare(
