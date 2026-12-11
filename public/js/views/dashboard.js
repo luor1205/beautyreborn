@@ -1,6 +1,7 @@
 import {
   api, el, card, pageHead, tile, pill, money, prettyDate, dataTable, daysBetween, todayISO, stockText, plural, packName,
 } from '../core.js';
+import { serviceForm } from './services.js';
 
 export async function render() {
   const d = await api('/reports/dashboard');
@@ -88,7 +89,7 @@ export async function render() {
 
   return el('div', {},
     pageHead('Dashboard', `${prettyDate(d.today)} · month to date`,
-      el('a', { href: '#/services' }, el('button', { type: 'button' }, 'Log a service'))),
+      el('button', { type: 'button', onclick: () => serviceForm() }, 'Log a service')),
     tiles,
     el('div', { style: 'height:16px' }),
     card('Recent services',

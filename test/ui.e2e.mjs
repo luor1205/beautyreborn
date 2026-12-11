@@ -956,6 +956,17 @@ try {
     if (eye) await js(`fetch('/api/products/${eye.id}', { method: 'DELETE' }).then(r => r.json())`);
   }
 
+  /* 13h. Log a service from the dashboard opens the form right there */
+  await goto('#/dashboard');
+  await click('Log a service');
+  await sleep(900);
+  check('Log a service on the dashboard opens the form without leaving the dashboard',
+    (await modalOpen()) && (await js(`location.hash`)) === '#/dashboard'
+      && (await js(`document.querySelector('#modal-root .modal h2, #modal-root .modal-title')?.textContent || ''`)).includes('Log a service'),
+    await js(`location.hash`));
+  await js(`document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))`);
+  await sleep(400);
+
   /* 14. The payment report adds up to the cash statement */
   const allBooks = await apiGet('/reports/summary');
   const allMethods = await apiGet('/reports/by-payment-method');
