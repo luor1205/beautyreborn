@@ -967,6 +967,92 @@ try {
   await js(`document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))`);
   await sleep(400);
 
+  /* 13i. Usual products per service: filled in when the service is picked, saved or updated from a visit */
+  const allTypes = await apiGet('/service-types');
+  const peel = allTypes.find((t) => t.name === 'Chemical peel');
+  const dermaplaning = allTypes.find((t) => t.name === 'Dermaplaning');
+  const anyClient = (await apiGet('/clients')).find((c) => c.active);
+  const productRowsNow = () => js(`[...document.querySelectorAll('#modal-root select:not([name])')]
+    .filter(s => s.options[0]?.textContent === '— choose a product —')
+    .map(s => ({ id: Number(s.value), qty: s.parentElement.querySelector('input[type=number]').value }))`);
+  const offerNow = () => js(`(() => {
+    const box = [...document.querySelectorAll('#modal-root label')].find(l => /usual (products|amounts) for/.test(l.textContent) && l.querySelector('input[type=checkbox]'));
+    return box && box.offsetParent !== null ? { text: box.textContent.trim(), checked: box.querySelector('input').checked } : null;
+  })()`);
+  const usualOf = async (typeId) => (await apiGet('/service-type-products')).filter((u) => u.service_type_id === typeId)
+    .map((u) => `${u.product_id}:${u.qty}`).sort().join(',');
+  const peelBefore = await usualOf(peel.id);
+
+  await goto('#/services');
+  await click('Log a service');
+  await sleep(700);
+  await setField('Date', '2026-10-20');
+  await setField('Client', String(anyClient.id));
+  await setField('Service', String(peel.id));
+  await sleep(500);
+  let rowsNow = await productRowsNow();
+  check('picking a service fills in its usual products and amounts',
+    rowsNow.map((r) => `${r.id}:${r.qty}`).sort().join(',') === peelBefore && rowsNow.length === 2,
+    `${JSON.stringify(rowsNow)} vs ${peelBefore}`);
+  check('usual amounts used as they are need no offer', (await offerNow()) === null, JSON.stringify(await offerNow()));
+  await js(`(() => { const q = [...document.querySelectorAll('#modal-root select:not([name])')]
+    .filter(s => s.options[0]?.textContent === '— choose a product —')[1].parentElement.querySelector('input[type=number]');
+    q.value = '8'; q.dispatchEvent(new Event('input', { bubbles: true })); })()`);
+  await sleep(200);
+  let offer = await offerNow();
+  check('changed amounts offer to update the usual ones, unticked', /Make these the usual amounts for Chemical peel/.test(offer?.text)
+    && offer.checked === false, JSON.stringify(offer));
+  await click('Log service', 'document.getElementById("modal-root")');
+  await sleep(1000);
+  check('a visit with different amounts leaves the usual ones alone unless asked', (await usualOf(peel.id)) === peelBefore,
+    (await modalError()) || await usualOf(peel.id));
+
+  await click('Log a service');
+  await sleep(700);
+  await setField('Date', '2026-10-20');
+  await setField('Client', String(anyClient.id));
+  await setField('Service', String(peel.id));
+  await sleep(400);
+  await js(`(() => { const q = [...document.querySelectorAll('#modal-root select:not([name])')]
+    .filter(s => s.options[0]?.textContent === '— choose a product —')[1].parentElement.querySelector('input[type=number]');
+    q.value = '8'; q.dispatchEvent(new Event('input', { bubbles: true }));
+    const box = [...document.querySelectorAll('#modal-root label')].find(l => /usual amounts for/.test(l.textContent)).querySelector('input');
+    box.checked = true; })()`);
+  await click('Log service', 'document.getElementById("modal-root")');
+  await sleep(1000);
+  check('ticking the offer updates the usual amounts', (await usualOf(peel.id)).includes(':8') && (await usualOf(peel.id)) !== peelBefore,
+    (await modalError()) || await usualOf(peel.id));
+
+  // A service with no usual products: the first products entered are offered as the usual ones.
+  await click('Log a service');
+  await sleep(700);
+  await setField('Date', '2026-10-20');
+  await setField('Client', String(anyClient.id));
+  await setField('Service', String(dermaplaning.id));
+  await sleep(400);
+  check('a service without usual products starts with none', (await productRowsNow()).length === 0);
+  await click('+ Add product');
+  await sleep(200);
+  await js(`(() => { const s = [...document.querySelectorAll('#modal-root select:not([name])')]
+    .filter(s => s.options[0]?.textContent === '— choose a product —')[0];
+    s.value = ${JSON.stringify(String(products[1].id))}; s.dispatchEvent(new Event('change', { bubbles: true }));
+    const q = s.parentElement.querySelector('input[type=number]'); q.value = '3'; q.dispatchEvent(new Event('input', { bubbles: true })); })()`);
+  await sleep(200);
+  offer = await offerNow();
+  check('the first products for a service are offered as its usual ones, ticked',
+    /Save these as the usual products for Dermaplaning/.test(offer?.text) && offer.checked === true, JSON.stringify(offer));
+  await click('Log service', 'document.getElementById("modal-root")');
+  await sleep(1000);
+  check('logging the visit saves them as the usual products', (await usualOf(dermaplaning.id)) === `${products[1].id}:3`,
+    (await modalError()) || await usualOf(dermaplaning.id));
+
+  await goto('#/setup');
+  const setupRow = await js(`[...document.querySelectorAll('table.data tbody tr')].find(r => r.textContent.includes('Dermaplaning'))?.textContent || ''`);
+  check('Setup lists each service\'s usual products', setupRow.includes(`3 `) && setupRow.includes(products[1].name), setupRow.slice(0, 160));
+  const dup = await js(`fetch('/api/service-types/${dermaplaning.id}/products', { method: 'PUT', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ items: [{ product_id: ${products[1].id}, qty: 1 }, { product_id: ${products[1].id}, qty: 2 }] }) }).then(r => r.json())`);
+  check('a product cannot be listed twice in the usual products', /listed twice/.test(String(dup.error)), dup.error || 'saved');
+
   /* 14. The payment report adds up to the cash statement */
   const allBooks = await apiGet('/reports/summary');
   const allMethods = await apiGet('/reports/by-payment-method');

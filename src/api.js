@@ -984,6 +984,38 @@ api.delete('/expenses/:id', h((req) => {
   db.prepare(`DELETE FROM expenses WHERE id = ?`).run(id);
   return { deleted: true };
 }));
+/* ------------------------------------------- usual products for a service */
+
+/** Every service's usual products, for the visit form. */
+api.get('/service-type-products', h(() => db.prepare(
+  `SELECT stp.service_type_id, stp.product_id, stp.qty
+   FROM service_type_products stp JOIN products p ON p.id = stp.product_id
+   WHERE p.active = 1 ORDER BY stp.service_type_id, p.name COLLATE NOCASE`
+).all()));
+
+/** Replaces a service's usual products. An empty list clears them. */
+api.put('/service-types/:id/products', h((req) => {
+  const typeId = int(req.params.id);
+  if (!db.prepare(`SELECT 1 FROM service_types WHERE id = ?`).get(typeId)) throw new HttpError(404, 'Service not found');
+  const items = Array.isArray(req.body?.items) ? req.body.items : [];
+  const seen = new Set();
+  const rows = items.map((it) => {
+    const productId = int(it.product_id);
+    const qty = num(it.qty);
+    if (!db.prepare(`SELECT 1 FROM products WHERE id = ?`).get(productId)) throw bad('One of those products no longer exists');
+    if (!(qty > 0)) throw bad('Each usual amount must be more than zero');
+    if (seen.has(productId)) throw bad('A product is listed twice. Combine the amounts into one line.');
+    seen.add(productId);
+    return [typeId, productId, qty];
+  });
+  db.transaction(() => {
+    db.prepare(`DELETE FROM service_type_products WHERE service_type_id = ?`).run(typeId);
+    const insert = db.prepare(`INSERT INTO service_type_products (service_type_id, product_id, qty) VALUES (?, ?, ?)`);
+    for (const r of rows) insert.run(...r);
+  })();
+  return { items: rows.map(([, product_id, qty]) => ({ product_id, qty })) };
+}));
+
 /* ---------------------------------------------------------- supplier orders */
 
 /**

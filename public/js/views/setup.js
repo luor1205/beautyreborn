@@ -1,9 +1,13 @@
 import {
   api, el, card, pageHead, money, dataTable, openForm, confirmDialog, toast, reload,
-  button, pill, EXPORTS,
+  button, pill, plural, EXPORTS,
 } from '../core.js';
+import { productRows } from './services.js';
 
-function serviceTypeForm(existing) {
+async function serviceTypeForm(existing) {
+  const [products, usual] = await Promise.all([api('/products'), api('/service-type-products')]);
+  const active = products.filter((p) => p.active);
+  const mine = existing ? usual.filter((u) => u.service_type_id === existing.id) : [];
   openForm({
     title: existing ? `Edit ${existing.name}` : 'New service type',
     values: existing || { default_minutes: 60 },
@@ -17,13 +21,25 @@ function serviceTypeForm(existing) {
       },
       { name: 'default_minutes', label: 'Minutes', type: 'number', span: 1 },
       { name: 'notes', label: 'Description', type: 'textarea', rows: 2 },
+      {
+        name: 'usual_products', type: 'custom',
+        render(wrap) {
+          const list = productRows(active, mine.map((u) => ({ product_id: u.product_id, qty: u.qty })));
+          wrap.append(el('label', { class: 'field' }, 'Usual products'), list.node,
+            el('div', { class: 'hint', style: 'margin-top:6px' },
+              'What one visit usually uses. Logging this service fills these in; you can change them on each visit.'));
+          return () => ({ usual_products: list.items() });
+        },
+      },
       { name: 'active', label: 'Offered', type: 'checkbox', default: existing ? !!existing.active : true },
     ],
     onSubmit: async (data) => {
-      await api(existing ? `/service-types/${existing.id}` : '/service-types', {
+      const { usual_products: usualProducts, ...body } = data;
+      const saved = await api(existing ? `/service-types/${existing.id}` : '/service-types', {
         method: existing ? 'PUT' : 'POST',
-        body: data,
+        body,
       });
+      await api(`/service-types/${saved?.id ?? existing.id}/products`, { method: 'PUT', body: { items: usualProducts } });
       toast(existing ? 'Service updated' : 'Service added');
       reload();
     },
@@ -65,7 +81,12 @@ async function securityCard() {
 }
 
 export async function render() {
-  const types = await api('/service-types');
+  const [types, usual, products] = await Promise.all([api('/service-types'), api('/service-type-products'), api('/products')]);
+  const productName = new Map(products.map((p) => [p.id, p]));
+  const usualText = (t) => usual.filter((u) => u.service_type_id === t.id).map((u) => {
+    const p = productName.get(u.product_id);
+    return `${u.qty} ${plural(p.unit, u.qty === 1 ? 1 : 2)} ${p.name}`;
+  }).join(', ');
   const security = await securityCard();
 
   const exportRow = Object.entries(EXPORTS).map(([what, label]) =>
@@ -89,6 +110,7 @@ export async function render() {
               : '—'),
           },
           { key: 'default_minutes', label: 'Minutes', align: 'num' },
+          { key: 'usual', label: 'Usual products', cls: 'wrap', render: (t) => usualText(t) || el('span', { class: 'hint' }, 'none yet') },
           {
             key: 'actions', label: '',
             render: (t) => el('span', { style: 'display:flex;gap:4px' },

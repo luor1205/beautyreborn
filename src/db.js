@@ -178,6 +178,16 @@ CREATE TABLE IF NOT EXISTS expenses (
 );
 CREATE INDEX IF NOT EXISTS idx_expenses_date ON expenses(expense_date);
 
+/* The products a service usually uses, and how much of each (in the product's
+   usage unit: ml, pieces...). The visit form fills these in when the service
+   is picked; what a visit actually used is still recorded on the visit. */
+CREATE TABLE IF NOT EXISTS service_type_products (
+  service_type_id INTEGER NOT NULL REFERENCES service_types(id) ON DELETE CASCADE,
+  product_id      INTEGER NOT NULL REFERENCES products(id) ON DELETE CASCADE,
+  qty             REAL NOT NULL,
+  PRIMARY KEY (service_type_id, product_id)
+);
+
 /* A supplier order or receipt, entered as one. Its stock lines become 'purchase'
    movements and its other lines become expenses, each tagged with the order's
    id and carrying its share of tax and shipping (less any discount), so the

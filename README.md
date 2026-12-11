@@ -33,7 +33,12 @@ real records. To start over for real, delete the `data/` folder.
 ### First things to set up
 
 1. **Setup → New service type** — add the treatments you offer with their standard
-   prices. Logging a visit then becomes two clicks.
+   prices. Logging a visit then becomes two clicks. Each service can also have its
+   *usual products*, such as 12 ml of peel solution and 5 ml of cleanser, which
+   picking the service fills in on a visit. You don't have to set them up front:
+   the first time you log products for a service, the form offers to save them
+   as its usual ones, and offers to update them when a visit uses different
+   amounts.
 2. **Inventory → New product** — add what you stock, the way it comes and the
    way you use it: a cream in 500 ml bottles used by the ml is *bottle*, *500*,
    *ml*; sheet masks in boxes of 10 are *box*, *10*, *piece*; something used or

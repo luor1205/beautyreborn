@@ -75,6 +75,17 @@ const run = db.transaction(() => {
     ).run(date, productId, type, qty, cost, price, clientId, serviceId,
       type === 'sale' ? (Math.random() < 0.75 ? 'card' : 'cash') : '');
   const productRow = (id) => db.prepare(`SELECT * FROM products WHERE id = ?`).get(id);
+
+  // Usual products for a few services: [service, product, amount in its usage unit].
+  // The rest have none yet, so logging them shows the offer to save some.
+  for (const [type, product, qty] of [
+    [0, 3, 12], [0, 1, 5], [0, 7, 1], // Signature facial: enzyme mask, cleanser, a sheet mask
+    [1, 3, 15], [1, 1, 5],            // Deep-cleansing facial
+    [2, 2, 12], [2, 1, 5],            // Chemical peel: glycolic, cleanser
+  ]) {
+    db.prepare(`INSERT INTO service_type_products (service_type_id, product_id, qty) VALUES (?, ?, ?)`)
+      .run(types[type], products[product], qty);
+  }
   const perUnit = (p, packCents) => packCents / p.pack_size;
 
   // Opening stock, then a restock every month, sized so the back bar never runs dry.

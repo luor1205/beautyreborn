@@ -6,58 +6,162 @@ import {
 
 /** Everything the service form needs to populate its pickers. */
 async function formData() {
-  const [clients, types, products, gifts] = await Promise.all([
+  const [clients, types, products, gifts, usual] = await Promise.all([
     api('/clients'),
     api('/service-types'),
     api('/products'),
     api('/gift-certificates'),
+    api('/service-type-products'),
   ]);
+  const typical = new Map();
+  for (const u of usual) {
+    if (!typical.has(u.service_type_id)) typical.set(u.service_type_id, []);
+    typical.get(u.service_type_id).push({ product_id: u.product_id, qty: u.qty });
+  }
   return {
     clients: clients.filter((c) => c.active),
     types: types.filter((t) => t.active),
     products: products.filter((p) => p.active),
     gifts: gifts.filter((g) => !g.voided_at && g.balance_cents > 0),
+    typical,
   };
 }
 
-/** Repeater for back-bar product consumed during a treatment. */
-function productsUsedField(products, initial) {
+/**
+ * Rows of product and amount, in each product's usage unit (ml, pieces...).
+ * Used for what a visit used and for a service's usual products.
+ * Returns { node, items(), set(items), onChange(fn) }.
+ */
+export function productRows(products, initial = []) {
+  const byId = new Map(products.map((p) => [p.id, p]));
+  const rows = el('div', { style: 'display:flex;flex-direction:column;gap:8px' });
+  const specs = [];
+  const listeners = [];
+  const changed = (byUser) => listeners.forEach((fn) => fn(byUser));
+
+  const addRow = (value = {}, byUser = true) => {
+    const select = el('select', {},
+      el('option', { value: '' }, '— choose a product —'),
+      products.map((p) => el('option', { value: p.id }, p.name)));
+    select.value = value.product_id ?? '';
+    const qty = el('input', { type: 'number', step: 'any', min: '0', inputmode: 'decimal', value: value.qty ?? '', style: 'max-width:88px' });
+    const unit = el('span', { class: 'hint', style: 'min-width:48px' });
+    const showUnit = () => {
+      const p = byId.get(Number(select.value));
+      unit.textContent = p ? plural(p.unit, Number(qty.value) === 1 ? 1 : 2) : '';
+    };
+    const spec = { select, qty };
+    const row = el('div', { style: 'display:flex;gap:8px;align-items:center' },
+      select, qty, unit,
+      el('button', {
+        class: 'ghost sm', type: 'button',
+        onclick: () => { row.remove(); specs.splice(specs.indexOf(spec), 1); changed(true); },
+      }, 'Remove'));
+    for (const c of [select, qty]) {
+      c.addEventListener('input', () => { showUnit(); changed(true); });
+      c.addEventListener('change', () => { showUnit(); changed(true); });
+    }
+    showUnit();
+    specs.push(spec);
+    rows.append(row);
+    if (byUser) changed(true);
+    return select;
+  };
+
+  const set = (items) => {
+    for (const sp of specs.splice(0)) sp.select.parentElement.remove();
+    items.forEach((it) => addRow(it, false));
+    changed(false);
+  };
+  initial.forEach((it) => addRow(it, false));
+
+  return {
+    node: el('div', {}, rows,
+      el('button', { class: 'ghost sm', type: 'button', style: 'margin-top:8px', onclick: () => addRow().focus() }, '+ Add product')),
+    items: () => specs
+      .filter((sp) => sp.select.value && Number(sp.qty.value) > 0)
+      .map((sp) => ({ product_id: Number(sp.select.value), qty: Number(sp.qty.value) })),
+    set,
+    onChange: (fn) => listeners.push(fn),
+  };
+}
+
+const sameItems = (a, b) => a.length === b.length
+  && a.every((x) => b.some((y) => y.product_id === x.product_id && Math.abs(y.qty - x.qty) < 1e-9));
+
+/**
+ * Product used on a visit. Picking a service fills in its usual products; the
+ * form then offers to save them as the usual ones (the first time) or to
+ * update them (when this visit used different amounts).
+ */
+function productsUsedField(products, typical, types, existing) {
   return {
     name: 'products_used',
     type: 'custom',
     render(wrap) {
-      const rows = el('div', { style: 'display:flex;flex-direction:column;gap:8px' });
-      const specs = [];
+      const list = productRows(products, existing?.products_used || []);
+      const nameOf = new Map(products.map((p) => [p.id, p]));
+      // Typed into by hand (rather than filled from the service): picking a service no longer replaces it.
+      let touched = !!existing;
+      const saveBox = el('input', { type: 'checkbox' });
+      const saveText = el('span');
+      const saveHint = el('div', { class: 'hint' });
+      const saveRow = el('div', { hidden: true, style: 'margin-top:8px' },
+        el('label', { style: 'display:flex;gap:8px;align-items:center;font-weight:500' }, saveBox, saveText), saveHint);
+      const useUsual = el('button', { class: 'link', type: 'button', hidden: true }, 'Use the usual products');
+      let offer = null; // 'save' | 'update' | null
+      let lastOffer = null;
 
-      const addRow = (value = {}) => {
-        const select = el('select', {},
-          el('option', { value: '' }, '— choose a product —'),
-          products.map((p) => el('option', { value: p.id }, `${p.name} (${plural(p.unit, 2)})`)));
-        select.value = value.product_id ?? '';
-        const qty = el('input', { type: 'number', step: '0.01', min: '0', value: value.qty ?? 1, style: 'max-width:88px' });
-        const spec = { select, qty };
-        const row = el('div', { style: 'display:flex;gap:8px;align-items:center' },
-          select, qty,
-          el('button', {
-            class: 'ghost sm', type: 'button',
-            onclick: () => { row.remove(); specs.splice(specs.indexOf(spec), 1); },
-          }, 'Remove'));
-        specs.push(spec);
-        rows.append(row);
-      };
+      const typeSelect = () => wrap.closest('form')?.elements?.service_type_id;
+      const currentType = () => types.find((t) => String(t.id) === typeSelect()?.value);
+      const usualFor = (t) => (t ? typical.get(t.id) || [] : []);
+      const describe = (items) => items.map((i) => {
+        const p = nameOf.get(i.product_id);
+        return p ? `${i.qty} ${plural(p.unit, i.qty === 1 ? 1 : 2)} ${p.name}` : '';
+      }).filter(Boolean).join(', ');
 
-      (initial || []).forEach(addRow);
+      function refresh() {
+        const t = currentType();
+        const used = list.items();
+        const usual = usualFor(t);
+        offer = !t || !used.length ? null : !usual.length ? 'save' : sameItems(used, usual) ? null : 'update';
+        saveRow.hidden = !offer;
+        useUsual.hidden = !(t && usual.length && !sameItems(used, usual));
+        useUsual.textContent = `Use the usual products for ${t?.name || 'this service'}`;
+        if (offer && offer !== lastOffer) {
+          // Saving them the first time is almost always wanted; changing them is not, as one visit can be unusual.
+          saveBox.checked = offer === 'save';
+        }
+        lastOffer = offer;
+        if (offer === 'save') {
+          saveText.textContent = `Save these as the usual products for ${t.name}`;
+          saveHint.textContent = 'Next time, picking this service fills them in.';
+        } else if (offer === 'update') {
+          saveText.textContent = `Make these the usual amounts for ${t.name}`;
+          saveHint.textContent = `Usually: ${describe(usual)}.`;
+        }
+      }
+
+      list.onChange((byUser) => { if (byUser) touched = true; refresh(); });
+      useUsual.addEventListener('click', () => { list.set(usualFor(currentType())); touched = false; refresh(); });
+      setTimeout(() => {
+        typeSelect()?.addEventListener('change', () => {
+          if (!touched) list.set(usualFor(currentType()));
+          refresh();
+        });
+        refresh();
+      });
 
       wrap.append(
         el('label', { class: 'field' }, 'Product used (back bar)'),
-        rows,
-        el('button', { class: 'ghost sm', type: 'button', style: 'margin-top:8px;align-self:flex-start', onclick: () => addRow() }, '+ Add product'),
+        list.node,
+        useUsual,
+        saveRow,
         el('div', { class: 'hint', style: 'margin-top:6px' }, 'Deducts from stock at cost and counts toward cost of services.'));
 
       return () => ({
-        products_used: specs
-          .filter((s) => s.select.value && Number(s.qty.value) > 0)
-          .map((s) => ({ product_id: Number(s.select.value), qty: Number(s.qty.value) })),
+        products_used: list.items(),
+        _save_usual: offer && saveBox.checked ? { service_type_id: currentType().id, items: list.items() } : null,
       });
     },
   };
@@ -381,7 +485,7 @@ function visitControls({ existing, gifts, types }) {
 }
 
 export async function serviceForm(existing) {
-  const { clients, types, products, gifts } = await formData();
+  const { clients, types, products, gifts, typical } = await formData();
   if (!clients.length) {
     toast('Add a client first — a service has to belong to someone.', 'err');
     return;
@@ -411,11 +515,11 @@ export async function serviceForm(existing) {
       controls.priceField,
       { name: 'gratuity_cents', label: 'Gratuity', type: 'money', span: 1 },
       controls.paymentField,
-      productsUsedField(products, existing?.products_used),
+      productsUsedField(products, typical, types, existing),
       { name: 'notes', label: 'Treatment notes', type: 'textarea', rows: 3 },
     ],
     onSubmit: async (data) => {
-      const { _rest_cents: rest, _unknown_gift_code: unknownCode, gift_card_code: _code, ...body } = data;
+      const { _rest_cents: rest, _unknown_gift_code: unknownCode, gift_card_code: _code, _save_usual: saveUsual, ...body } = data;
       if (unknownCode) throw new Error(`No open gift card has the code "${unknownCode}". Check the code, or clear the box.`);
       if (rest > 0 && !body.payment_method) throw new Error('Choose how the rest was paid');
       // Nothing collected today: the method is moot, so record the usual one.
@@ -424,7 +528,17 @@ export async function serviceForm(existing) {
         method: existing ? 'PUT' : 'POST',
         body,
       });
-      toast(existing ? 'Service updated' : 'Service logged');
+      // The visit is saved by now, so a failure here must not leave the form open to be sent twice.
+      let usualSaved = false;
+      if (saveUsual) {
+        try {
+          await api(`/service-types/${saveUsual.service_type_id}/products`, { method: 'PUT', body: { items: saveUsual.items } });
+          usualSaved = true;
+        } catch (err) {
+          toast(`The usual products were not saved: ${err.message}`, 'err');
+        }
+      }
+      toast(`${existing ? 'Service updated' : 'Service logged'}${usualSaved ? '. Usual products saved' : ''}`);
       reload();
     },
   });
