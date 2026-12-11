@@ -1272,7 +1272,7 @@ api.post('/receipt-photos/:id/read', async (req, res, next) => {
   try {
     const photo = db.prepare(`SELECT * FROM receipt_photos WHERE id = ?`).get(int(req.params.id));
     if (!photo) throw new HttpError(404, 'Photo not found');
-    const products = db.prepare(`SELECT id, name, unit, pack_name, pack_size FROM products WHERE active = 1 ORDER BY name`).all();
+    const products = db.prepare(`SELECT id, name, category, unit, pack_name, pack_size FROM products WHERE active = 1 ORDER BY name`).all();
     res.json(await readReceipt(readFileSync(join(receiptsDir, photo.filename)), photo.mime, products));
   } catch (err) {
     next(err);

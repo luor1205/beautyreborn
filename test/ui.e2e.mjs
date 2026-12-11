@@ -835,12 +835,15 @@ try {
     && document.querySelectorAll('#modal-root .order-new-product')[0].hidden`);
   check('an order line for a name not in the list asks how the new product comes', newBoxShown);
   // Only the new product's box is showing; the hidden one on the cream line has the same labels.
-  await js(`(() => {
+  const sentence = await js(`(() => {
     const box = [...document.querySelectorAll('#modal-root .order-new-product')].find(b => !b.hidden);
-    const set = (label, v) => { const i = [...box.querySelectorAll('label.field')].find(l => l.textContent.startsWith(label)).querySelector('input');
+    const set = (label, v) => { const i = box.querySelector('input[aria-label="' + label + '"]');
       i.value = v; i.dispatchEvent(new Event('input', { bubbles: true })); };
-    set('Bought as', 'bottle'); set('Amount in each', '30'); set('Used in', 'ml');
+    set('Bought as', 'bottle'); set('Amount in each', '30'); set('Unit used in treatments', 'ml');
+    return box.textContent;
   })()`);
+  check('the new product box follows what it is bought as ("Each bottle contains")',
+    /Each bottle contains/.test(sentence) && /Retail price per bottle/.test(sentence), sentence.slice(0, 140));
   await click('+ Line not for stock');
   await fillLine(2, ['Cotton pads', null, '40.00']);
   let hint = await setTotals('', '24.00', '16.00', '200.00');
@@ -926,7 +929,16 @@ try {
       picker.files = dt.files;
       picker.dispatchEvent(new Event('change'));
     })()`);
-    await sleep(2500);
+    await sleep(800);
+    const whileReading = await js(`(() => {
+      const banner = document.querySelector('#modal-root .order-reading');
+      return { text: banner?.textContent || '', spinner: !!banner?.querySelector('.spinner'),
+        dimmed: document.querySelector('#modal-root .order-block').classList.contains('is-reading') };
+    })()`);
+    check('while a receipt is read, a banner with a timer says so and the lines are dimmed',
+      /Reading the receipt/.test(whileReading.text) && /\d+ s/.test(whileReading.text) && whileReading.spinner && whileReading.dimmed,
+      JSON.stringify(whileReading).slice(0, 160));
+    await sleep(2200);
     const filled = await js(`(() => {
       const m = document.getElementById('modal-root');
       const lines = [...m.querySelectorAll('.order-line')];
@@ -938,6 +950,11 @@ try {
         lines: lines.length,
         firstInfo: lines[0]?.querySelector('.hint').textContent,
         newBox: box && !box.hidden ? [...box.querySelectorAll('input')].slice(0, 3).map(i => i.value).join('/') : 'hidden',
+        sentence: box?.textContent || '',
+        category: box?.querySelector('input[list=order-categories]')?.value,
+        expenseCategory: lines[2]?.querySelector('.qty select')?.value,
+        dimmed: m.querySelector('.order-block').classList.contains('is-reading'),
+        done: m.querySelector('.order-read-done')?.textContent || '',
         check: m.querySelector('.order-block > .hint:last-child').textContent,
         note: [...m.querySelectorAll('.hint.hint-warning')].map(n => n.textContent).join(' '),
       };
@@ -947,8 +964,31 @@ try {
     check('lines read off the receipt match existing products and describe new ones',
       filled.lines === 3 && !/New product/.test(filled.firstInfo) && filled.newBox === 'jar/50/ml',
       `${filled.lines} lines; "${filled.firstInfo}"; new ${filled.newBox}`);
+    check('a new product reads as a sentence that follows what it is bought as',
+      /Each jar contains/.test(filled.sentence) && /Retail price per jar/.test(filled.sentence), filled.sentence.slice(0, 160));
+    check('categories are predicted for new products and expenses',
+      filled.category === 'Eye care' && filled.expenseCategory === 'Equipment', `${filled.category} / ${filled.expenseCategory}`);
+    check('after reading, the lines are back to normal and the result says how many lines were filled',
+      !filled.dimmed && /Filled in 3 lines/.test(filled.done), filled.done.slice(0, 120));
     check('the read order is checked against the receipt total and flagged for review',
-      /Matches/.test(filled.check) && /Check each line/.test(filled.note), `${filled.check} | ${filled.note}`);
+      /Matches/.test(filled.check) && /Check each line/.test(filled.done), `${filled.check} | ${filled.done}`);
+    // A line read as the wrong kind can be switched either way, keeping its name and amount.
+    const lineState = () => js(`[...document.querySelectorAll('#modal-root .order-line')].map(l => {
+      const name = l.querySelector('.grow input').value;
+      const kind = l.querySelector('.qty select') ? 'expense' : 'stock';
+      return kind + ':' + name + ':' + l.querySelector('.price input').value;
+    }).join('|')`);
+    await js(`[...document.querySelectorAll('#modal-root .order-line')][2].querySelector('button.link').click()`);
+    await sleep(300);
+    const asStock = await lineState();
+    const stockCheck = await js(`document.querySelector('#modal-root .order-block > .hint:last-child').textContent`);
+    check('an expense line read off a receipt can be made stock, keeping its name, amount and place',
+      asStock.split('|')[2] === 'stock:Spatulas:8.00' && asStock.split('|').length === 3 && /Matches/.test(stockCheck),
+      `${asStock} | ${stockCheck}`);
+    await js(`[...document.querySelectorAll('#modal-root .order-line')][2].querySelector('button.link').click()`);
+    await sleep(300);
+    const backToExpense = await lineState();
+    check('a stock line can be turned back into an expense', backToExpense.split('|')[2] === 'expense:Spatulas:8.00', backToExpense);
     await click('Receive order', 'document.getElementById("modal-root")');
     await sleep(1200);
     const readOrder = (await apiGet('/orders?from=2000-01-01&to=2100-01-01')).find((o) => o.reference === 'INV-0001');
@@ -956,6 +996,7 @@ try {
       (await modalError()) || JSON.stringify(readOrder || {}).slice(0, 120));
     if (readOrder) await js(`fetch('/api/orders/${readOrder.id}', { method: 'DELETE' }).then(r => r.json())`);
     const eye = (await apiGet('/products')).find((p) => p.name === 'Peptide Eye Cream 50ml');
+    check('a new product from a receipt is saved with its predicted category', eye?.category === 'Eye care', eye?.category);
     if (eye) await js(`fetch('/api/products/${eye.id}', { method: 'DELETE' }).then(r => r.json())`);
   }
 
@@ -1108,6 +1149,8 @@ try {
   }
 } catch (err) {
   console.error('ABORTED:', err.message);
+  // A run that stops partway must fail, or CI would publish what was never tested.
+  results.push({ ok: false, name: `aborted: ${err.message}` });
 } finally {
   const failed = results.filter((r) => !r.ok);
   console.log(`\n${results.length - failed.length}/${results.length} checks passed`);

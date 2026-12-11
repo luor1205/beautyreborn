@@ -8,6 +8,7 @@
    for the UI tests. */
 
 import Anthropic from '@anthropic-ai/sdk';
+import { EXPENSE_CATEGORIES } from '../public/js/categories.js';
 
 const MODEL = 'claude-opus-5-5';
 const READABLE = {
@@ -37,7 +38,7 @@ const SCHEMA = {
       items: {
         type: 'object',
         additionalProperties: false,
-        required: ['description', 'kind', 'product_id', 'quantity', 'line_total_cents', 'pack_name', 'pack_size', 'unit'],
+        required: ['description', 'kind', 'product_id', 'quantity', 'line_total_cents', 'pack_name', 'pack_size', 'unit', 'category'],
         properties: {
           description: { type: 'string', description: 'The item as printed, tidied into a readable product name.' },
           kind: { type: 'string', enum: ['stock', 'expense'] },
@@ -47,6 +48,7 @@ const SCHEMA = {
           pack_name: { type: 'string', description: 'For a new stock product: what one unit comes in, e.g. bottle, box, jar, tube. Empty otherwise.' },
           pack_size: { type: 'number', description: 'For a new stock product: the amount in each pack, e.g. 50 for a 50 ml jar or 10 for a box of 10. 1 if unknown.' },
           unit: { type: 'string', description: 'For a new stock product: the unit used in treatments, e.g. ml, g, piece. Empty if unknown.' },
+          category: { type: 'string', description: 'For a new stock product: its product category. For an expense: one of the expense categories. Empty for a line matched to an existing product.' },
         },
       },
     },
@@ -64,13 +66,16 @@ Each line is either "stock" (product the studio keeps on its shelves: skin care 
 
 Match a stock line to the product list only when it is clearly the same product; a different size is a different product. For a line with no match, describe how it comes: a "Hydrating Cream 500ml" is pack_name "bottle", pack_size 500, unit "ml"; a "Sheet masks 10 pack" is "box", 10, "piece".
 
+Give each new product a category: reuse one of the studio's product categories when it fits, otherwise a short new one in the same style (e.g. Serum, Mask, Cleanser). Give each expense line one of these categories: ${EXPENSE_CATEGORIES.join(', ')}.
+
 Money is in cents. Line totals are what the line costs in total, not the unit price. Copy figures exactly as printed; if something cannot be read, give your best reading and say so in notes. Do not invent lines.`;
 
 function productList(products) {
   if (!products.length) return 'The studio has no products yet.';
+  const categories = [...new Set(products.map((p) => p.category).filter(Boolean))].sort();
   return 'Products the studio already stocks (id: name, how it comes):\n' + products
     .map((p) => `${p.id}: ${p.name} (${p.pack_size > 1 ? `${p.pack_name || 'pack'} of ${p.pack_size} ${p.unit}` : p.pack_name || p.unit})`)
-    .join('\n');
+    .join('\n') + (categories.length ? `\n\nThe studio's product categories: ${categories.join(', ')}` : '');
 }
 
 function fakeReading(products) {
@@ -78,9 +83,9 @@ function fakeReading(products) {
   return {
     supplier: 'Sample Supply Co', order_date: '2026-11-02', reference: 'INV-0001',
     lines: [
-      { description: p?.name || 'Sample Serum', kind: 'stock', product_id: p?.id ?? null, quantity: 2, line_total_cents: 5000, pack_name: '', pack_size: 1, unit: '' },
-      { description: 'Peptide Eye Cream 50ml', kind: 'stock', product_id: null, quantity: 1, line_total_cents: 4200, pack_name: 'jar', pack_size: 50, unit: 'ml' },
-      { description: 'Spatulas', kind: 'expense', product_id: null, quantity: 1, line_total_cents: 800, pack_name: '', pack_size: 1, unit: '' },
+      { description: p?.name || 'Sample Serum', kind: 'stock', product_id: p?.id ?? null, quantity: 2, line_total_cents: 5000, pack_name: '', pack_size: 1, unit: '', category: '' },
+      { description: 'Peptide Eye Cream 50ml', kind: 'stock', product_id: null, quantity: 1, line_total_cents: 4200, pack_name: 'jar', pack_size: 50, unit: 'ml', category: 'Eye care' },
+      { description: 'Spatulas', kind: 'expense', product_id: null, quantity: 1, line_total_cents: 800, pack_name: '', pack_size: 1, unit: '', category: 'Equipment' },
     ],
     discount_cents: 0, tax_cents: 825, shipping_cents: 1000, total_cents: 11825, notes: '',
   };
@@ -96,7 +101,11 @@ class ReaderError extends Error {
  * @param {Array} products the studio's products, to match lines against
  */
 export async function readReceipt(data, mime, products) {
-  if (fake) return fakeReading(products);
+  if (fake) {
+    // Long enough for the interface's "reading" banner to be seen and tested.
+    await new Promise((resolve) => setTimeout(resolve, 1500));
+    return fakeReading(products);
+  }
   if (!client) {
     throw new ReaderError('Reading receipts needs an Anthropic API key. Set ANTHROPIC_API_KEY where the app runs, then restart it.', 503);
   }

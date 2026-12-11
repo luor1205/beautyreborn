@@ -508,7 +508,4 @@ export const EXPORTS = {
   expenses: 'Expenses',
 };
 
-export const EXPENSE_CATEGORIES = [
-  'Rent', 'Utilities', 'Supplies', 'Equipment', 'Insurance', 'Licensing & Education',
-  'Marketing', 'Software & Fees', 'Laundry', 'Travel', 'Taxes', 'Other',
-];
+export { EXPENSE_CATEGORIES } from './categories.js';

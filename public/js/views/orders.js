@@ -35,8 +35,14 @@ const field = (label, control, hint) => el('label', { class: 'field' }, label, c
 /** The lines, the totals and the check against the receipt, as one block. */
 function linesBlock(products, existing) {
   const byName = new Map(products.map((p) => [p.name.toLowerCase(), p]));
-  const productList = el('datalist', { id: 'order-products' },
-    products.filter((p) => p.active).map((p) => el('option', { value: p.name }, packLabel(p))));
+  const options = (id, values) => el('datalist', { id }, values.map((v) => el('option', { value: v })));
+  const seen = (key, extra) => [...new Set([...extra, ...products.map((p) => p[key]).filter(Boolean)])].sort();
+  const productList = el('div', { hidden: true },
+    el('datalist', { id: 'order-products' },
+      products.filter((p) => p.active).map((p) => el('option', { value: p.name }, packLabel(p)))),
+    options('order-pack-names', seen('pack_name', ['bottle', 'box', 'jar', 'tube', 'pack', 'bag'])),
+    options('order-units', seen('unit', ['ml', 'g', 'oz', 'piece'])),
+    options('order-categories', seen('category', [])));
   const rowsNode = el('div', { class: 'order-lines' });
   const rows = [];
 
@@ -56,20 +62,31 @@ function linesBlock(products, existing) {
     // Shown only for a name that is not a product yet.
     const d = line.new_product || {};
     const np = {
-      pack_name: el('input', { type: 'text', placeholder: 'bottle, box, jar', value: d.pack_name || '' }),
-      pack_size: el('input', { type: 'number', step: 'any', min: '0', value: d.pack_size || 1 }),
-      unit: el('input', { type: 'text', placeholder: 'ml, piece', value: d.unit || '' }),
-      pack_price: moneyBox(0),
-      category: el('input', { type: 'text', placeholder: 'Serum, mask…' }),
+      pack_name: el('input', { type: 'text', list: 'order-pack-names', placeholder: 'bottle, box, jar', value: d.pack_name || '', 'aria-label': 'Bought as' }),
+      pack_size: el('input', { type: 'number', step: 'any', min: '0', value: d.pack_size || 1, 'aria-label': 'Amount in each' }),
+      unit: el('input', { type: 'text', list: 'order-units', placeholder: 'ml, piece', value: d.unit || '', 'aria-label': 'Unit used in treatments' }),
+      category: el('input', { type: 'text', list: 'order-categories', placeholder: 'Serum, Mask…', value: d.category || '', 'aria-label': 'Category' }),
+      pack_price: moneyBox(0, { 'aria-label': 'Retail price' }),
     };
+    // "Each bottle contains", "Retail price per bottle": follows what it is bought as.
+    const eachWord = el('span'), perWord = el('span');
+    const sayPack = () => { const w = np.pack_name.value.trim() || 'pack'; eachWord.textContent = w; perWord.textContent = w; };
+    np.pack_name.addEventListener('input', sayPack);
+    sayPack();
     const newBox = el('div', { class: 'order-new-product', hidden: true },
-      el('div', { class: 'hint', style: 'grid-column:1/-1' }, 'New product: how it comes and how you use it.'),
-      field('Bought as', np.pack_name), field('Amount in each', np.pack_size), field('Used in', np.unit),
-      field('Retail price per pack', np.pack_price.node, el('span', { class: 'hint' }, '0 if not sold')), field('Category', np.category));
+      el('div', { class: 'order-np-title' }, 'New product: how it comes and how you use it'),
+      el('div', { class: 'order-np-row' },
+        el('span', { class: 'np-pair' }, 'Bought as', np.pack_name),
+        el('span', { class: 'np-pair' }, el('span', {}, 'Each ', eachWord, ' contains'), np.pack_size, np.unit)),
+      el('div', { class: 'order-np-row' },
+        el('span', { class: 'np-pair' }, 'Category', np.category),
+        el('span', { class: 'np-pair' }, el('span', {}, 'Retail price per ', perWord), np.pack_price.node,
+          el('span', { class: 'hint' }, '0 if not sold'))));
     const remove = el('button', { class: 'ghost sm', type: 'button', title: 'Remove this line' }, '✕');
+    const toExpense = el('button', { class: 'link sm', type: 'button' }, 'Not for stock? Make it an expense');
     const node = el('div', { class: 'order-line' },
       el('div', { class: 'order-line-main' },
-        el('div', { class: 'grow' }, name, info),
+        el('div', { class: 'grow' }, name, el('div', { class: 'order-line-info' }, info, toExpense)),
         el('div', { class: 'qty' }, packs),
         el('div', { class: 'price' }, price.node),
         remove),
@@ -100,19 +117,21 @@ function linesBlock(products, existing) {
       },
     };
     remove.addEventListener('click', () => { node.remove(); rows.splice(rows.indexOf(row), 1); recalc(); });
+    toExpense.addEventListener('click', () => swap(row, expenseRow({ description: name.value.trim(), line_cents: row.cents() })));
     return row;
   }
 
   function expenseRow(line = {}) {
     const description = el('input', { type: 'text', placeholder: 'What it is, e.g. cotton pads', value: line.description || '' });
     const category = el('select', {}, EXPENSE_CATEGORIES.map((c) => el('option', { value: c }, c)));
-    category.value = line.category || 'Supplies';
+    category.value = EXPENSE_CATEGORIES.includes(line.category) ? line.category : 'Supplies';
     const price = moneyBox(line.line_cents);
     const info = el('div', { class: 'hint' });
     const remove = el('button', { class: 'ghost sm', type: 'button', title: 'Remove this line' }, '✕');
+    const toStock = el('button', { class: 'link sm', type: 'button' }, 'Keep track of it? Make it stock');
     const node = el('div', { class: 'order-line' },
       el('div', { class: 'order-line-main' },
-        el('div', { class: 'grow' }, description, info),
+        el('div', { class: 'grow' }, description, el('div', { class: 'order-line-info' }, info, toStock)),
         el('div', { class: 'qty' }, category),
         el('div', { class: 'price' }, price.node),
         remove));
@@ -123,10 +142,21 @@ function linesBlock(products, existing) {
       collect: () => ({ kind: 'expense', description: description.value.trim(), category: category.value, line_cents: row.cents() }),
     };
     remove.addEventListener('click', () => { node.remove(); rows.splice(rows.indexOf(row), 1); recalc(); });
+    toStock.addEventListener('click', () => {
+      const next = swap(row, stockRow({ product_name: description.value.trim(), packs: 1, line_cents: row.cents() }));
+      next.node.querySelector('.qty input').select();
+    });
     return row;
   }
 
   const add = (row) => { rows.push(row); rowsNode.append(row.node); recalc(); return row; };
+  /** Turns a line into the other kind in place, keeping its name and amount. */
+  const swap = (from, to) => {
+    from.node.replaceWith(to.node);
+    rows[rows.indexOf(from)] = to;
+    recalc();
+    return to;
+  };
 
   function recalc() {
     const lineCents = rows.map((r) => r.cents());
@@ -182,13 +212,13 @@ function linesBlock(products, existing) {
     for (const r of rows.splice(0)) r.node.remove();
     for (const l of reading.lines) {
       const known = l.kind === 'stock' && byId.get(l.product_id);
-      if (l.kind === 'expense') add(expenseRow({ description: l.description, line_cents: l.line_total_cents }));
+      if (l.kind === 'expense') add(expenseRow({ description: l.description, category: l.category, line_cents: l.line_total_cents }));
       else {
         add(stockRow({
           product_name: known ? known.name : l.description,
           packs: l.quantity || 1,
           line_cents: l.line_total_cents,
-          new_product: known ? null : { pack_name: l.pack_name, pack_size: l.pack_size || 1, unit: l.unit },
+          new_product: known ? null : { pack_name: l.pack_name, pack_size: l.pack_size || 1, unit: l.unit, category: l.category },
         }));
       }
     }
@@ -245,19 +275,37 @@ function photosBlock(existing, { canRead, onRead }) {
   async function read(photo) {
     if (reading) return;
     reading = true;
-    readNote.className = 'hint';
-    readNote.textContent = 'Reading the receipt… this takes up to a minute.';
+    const started = Date.now();
+    const clock = el('span', { class: 'order-reading-clock' }, '0 s');
+    const detail = el('div', { class: 'hint' }, 'Finding the supplier, each item and the totals. This usually takes 15–45 seconds; the lines below fill in when it is done.');
+    readNote.className = 'order-reading';
+    readNote.setAttribute('role', 'status');
+    readNote.replaceChildren(
+      el('div', { class: 'order-reading-head' }, el('span', { class: 'spinner', 'aria-hidden': 'true' }), el('strong', {}, 'Reading the receipt…'), clock),
+      detail);
+    const tick = setInterval(() => {
+      const secs = Math.round((Date.now() - started) / 1000);
+      clock.textContent = `${secs} s`;
+      if (secs === 50) detail.textContent = 'Still reading: long or hard-to-read receipts can take up to two minutes. Keep this open.';
+    }, 1000);
+    onRead.busy?.(true);
     list.querySelectorAll('button').forEach((b) => { b.disabled = true; });
     try {
       const result = await api(`/receipt-photos/${photo.id}/read`, { method: 'POST' });
       onRead(result);
-      readNote.className = 'hint hint-warning';
-      readNote.textContent = `Filled in from the receipt. Check each line, quantity and price against it before receiving.${result.notes ? ` Note: ${result.notes}` : ''}`;
+      const n = result.lines?.length || 0;
+      readNote.className = 'order-read-done';
+      readNote.replaceChildren(
+        el('div', {}, el('strong', {}, `✓ Filled in ${n} ${n === 1 ? 'line' : 'lines'} from the receipt.`),
+          ' Check each line, quantity and price against it before receiving.'),
+        result.notes ? el('div', { class: 'hint hint-warning' }, `To check: ${result.notes}`) : '');
     } catch (err) {
       readNote.className = 'hint hint-warning';
-      readNote.textContent = err.message;
+      readNote.textContent = `Could not read the receipt: ${err.message}`;
     } finally {
+      clearInterval(tick);
       reading = false;
+      onRead.busy?.(false);
       list.querySelectorAll('button').forEach((b) => { b.disabled = false; });
     }
   }
@@ -338,6 +386,7 @@ export async function orderForm(existingId) {
     lines.fill(reading);
     supplier.dispatchEvent(new Event('input', { bubbles: true }));
   };
+  onRead.busy = (on) => lines.node.classList.toggle('is-reading', on);
   onRead.isBlank = () => !lines.collect().lines.some((l) => l.line_cents || l.product_id || l.new_product?.name || l.description);
   const suppliers = [...new Set(products.map((p) => p.supplier).filter(Boolean))].sort();
 
