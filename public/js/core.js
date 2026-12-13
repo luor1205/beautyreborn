@@ -176,7 +176,7 @@ export function toast(message, kind = 'ok') {
  * form) that has been edited asks first. Its Close and Cancel buttons are a
  * deliberate choice, so they close straight away.
  */
-function openModal(buildBody, { title, wide = false, onClose, protect = false } = {}) {
+function openModal(buildBody, { title, wide = false, compact = false, onClose, protect = false } = {}) {
   const root = document.getElementById('modal-root');
   let closed = false;
   let edited = false;
@@ -203,7 +203,7 @@ function openModal(buildBody, { title, wide = false, onClose, protect = false } 
   const onKey = (e) => { if (e.key === 'Escape') dismiss(); };
 
   const body = buildBody(close);
-  const modal = el('div', { class: wide ? 'modal wide' : 'modal' },
+  const modal = el('div', { class: ['modal', wide ? 'wide' : '', compact ? 'compact' : ''].join(' ').trim() },
     el('div', { class: 'modal-head' },
       el('h2', {}, title),
       el('button', { class: 'ghost sm', type: 'button', onclick: close }, 'Close')),
@@ -218,7 +218,8 @@ function openModal(buildBody, { title, wide = false, onClose, protect = false } 
 
   clear(root).append(scrim);
   document.addEventListener('keydown', onKey);
-  modal.querySelector('input, select, textarea, button:not(.ghost)')?.focus();
+  // On a touch screen, focusing a field would throw the keyboard up over the form at once.
+  if (!matchMedia('(pointer: coarse)').matches) modal.querySelector('input, select, textarea, button:not(.ghost)')?.focus();
   return close;
 }
 
@@ -233,7 +234,7 @@ export function confirmDialog(message, { confirmLabel = 'Delete', danger = true 
           el('button', { class: 'ghost', type: 'button', onclick: () => answer(false, close) }, 'Cancel'),
           el('button', { class: danger ? 'danger' : '', type: 'button', onclick: () => answer(true, close) }, confirmLabel))),
       // Dismissing with Escape counts as "no".
-      { title: 'Please confirm', onClose: () => { if (!answered) resolve(false); } }
+      { title: 'Please confirm', compact: true, onClose: () => { if (!answered) resolve(false); } }
     );
   });
 }
@@ -370,8 +371,10 @@ export function dataTable({ columns, rows, empty = 'Nothing recorded yet.', onRo
   const body = rows.map((row) => {
     const tr = el('tr', { class: onRow ? 'clickable' : null }, columns.map((c) => {
       const content = c.render ? c.render(row) : row[c.key];
-      return el('td', { class: [c.align === 'num' ? 'num' : '', c.cls || ''].join(' ').trim() || null },
-        content === null || content === undefined || content === '' ? '—' : content);
+      return el('td', {
+        class: [c.align === 'num' ? 'num' : '', c.cls || '', c.label ? '' : 'nolabel'].join(' ').trim() || null,
+        dataset: { label: c.label || '' },
+      }, content === null || content === undefined || content === '' ? '—' : content);
     }));
     if (onRow) {
       tr.addEventListener('click', (e) => {
@@ -385,7 +388,10 @@ export function dataTable({ columns, rows, empty = 'Nothing recorded yet.', onRo
   const hasFoot = footer || columns.some((c) => c.foot);
   const foot = hasFoot
     ? el('tfoot', {}, el('tr', {}, columns.map((c, i) =>
-        el('td', { class: c.align === 'num' ? 'num' : null }, c.foot ? c.foot(rows) : i === 0 ? (footer ?? 'Total') : ''))))
+        el('td', {
+          class: [c.align === 'num' ? 'num' : '', c.foot || i === 0 ? '' : 'empty-foot'].join(' ').trim() || null,
+          dataset: { label: i === 0 ? '' : c.label || '' },
+        }, c.foot ? c.foot(rows) : i === 0 ? (footer ?? 'Total') : ''))))
     : null;
 
   return el('div', { class: 'table-wrap' },

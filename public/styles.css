@@ -142,12 +142,12 @@ hr { border: 0; border-top: 1px solid var(--border); margin: 18px 0; }
 .card-head .hint { color: var(--muted); font-size: 12px; }
 /* align-items:start so a short card does not stretch to a tall neighbour. */
 .grid { display: grid; gap: 16px; align-items: start; }
-.grid.cols-2 { grid-template-columns: repeat(auto-fit, minmax(430px, 1fr)); }
-.grid.cols-3 { grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); }
+.grid.cols-2 { grid-template-columns: repeat(auto-fit, minmax(min(430px, 100%), 1fr)); }
+.grid.cols-3 { grid-template-columns: repeat(auto-fit, minmax(min(240px, 100%), 1fr)); }
 .grid > .card.full { grid-column: 1 / -1; }
 
 /* ------------------------------------------------------------ stat tiles */
-.tiles { display: grid; gap: 12px; grid-template-columns: repeat(auto-fit, minmax(176px, 1fr)); }
+.tiles { display: grid; gap: 12px; grid-template-columns: repeat(auto-fit, minmax(min(176px, 100%), 1fr)); }
 .tile {
   background: var(--surface-1);
   border: 1px solid var(--border);
@@ -315,14 +315,7 @@ button[disabled] { opacity: 0.5; cursor: not-allowed; }
 .tooltip .tt-row { display: flex; justify-content: space-between; gap: 14px; color: var(--text-secondary); }
 .tooltip .tt-row .k { display: inline-flex; align-items: center; gap: 6px; }
 
-@media (max-width: 760px) {
-  .app { flex-direction: column; }
-  .sidebar { position: static; height: auto; width: 100%; flex: none; flex-direction: row; align-items: center; overflow-x: auto; }
-  #nav { flex-direction: row; }
-  #nav a .label { display: none; }
-  .main { padding: 16px; }
-  .modal-grid { grid-template-columns: 1fr; }
-}
+
 @media print {
   .sidebar, .actions, .filters { display: none !important; }
 }
@@ -362,10 +355,7 @@ button[disabled] { opacity: 0.5; cursor: not-allowed; }
 .order-photo { display: flex; flex-direction: column; align-items: center; gap: 4px; }
 .order-photo img, .order-photo-file { width: 96px; height: 96px; object-fit: cover; border-radius: 6px; border: 1px solid var(--border, #e5e5ea); }
 .order-photo-file { display: flex; align-items: center; justify-content: center; font-weight: 600; color: var(--muted, #667); }
-@media (max-width: 640px) {
-  .order-line-head .qty, .order-line-main .qty { width: 80px; }
-  .order-line-head .price, .order-line-main .price { width: 96px; }
-}
+
 
 /* Reading a receipt: a clear banner while it works, and the lines it will replace dimmed. */
 .order-reading { margin: 6px 0; padding: 10px 12px; border-radius: 6px; border: 1px solid var(--series-1);
@@ -381,3 +371,129 @@ button[disabled] { opacity: 0.5; cursor: not-allowed; }
 .order-read-done { margin: 6px 0; padding: 8px 12px; border-radius: 6px; font-size: 13px;
   border: 1px solid var(--border, #e5e5ea); background: var(--surface-2, rgba(0,0,0,.03)); }
 .order-read-done .hint { margin-top: 4px; }
+
+/* -------------------------------------------------------- touch and phones */
+.menu-toggle { display: none; }
+/* Long words and figures wrap rather than push a form past the screen edge. */
+.modal, .modal-grid > * { min-width: 0; }
+.modal { overflow-wrap: anywhere; }
+.seg button { white-space: nowrap; }
+
+/* Any touch screen: inputs at 16px so iPhone Safari does not zoom in on them,
+   and buttons big enough to hit with a finger. */
+@media (pointer: coarse) {
+  input[type="text"], input[type="date"], input[type="number"], input[type="search"],
+  input[type="email"], input[type="tel"], input[type="password"], select, textarea { font-size: 16px; padding: 9px 10px; }
+  button { min-height: 40px; }
+  button.sm { min-height: 36px; padding: 6px 12px; font-size: 13px; }
+  button.link { min-height: 36px; padding: 6px 6px; }
+  .order-line-info button.link { min-height: 32px; }
+  label.field.checkline input[type="checkbox"] { width: 20px; height: 20px; }
+  .money-input input { padding-left: 24px; }
+  .money-input::before { left: 11px; }
+}
+
+@media (max-width: 760px) {
+  .app { flex-direction: column; }
+
+  /* A bar across the top: brand, then the current page; tapping it lists every page. */
+  .sidebar {
+    position: sticky; top: 0; z-index: 30; height: auto; width: 100%; flex: none;
+    flex-direction: row; flex-wrap: wrap; align-items: center; gap: 8px;
+    padding: 8px 12px; padding-top: max(8px, env(safe-area-inset-top));
+    border-right: 0; border-bottom: 1px solid var(--border);
+  }
+  .brand { padding: 0; }
+  .brand-text { display: none; }
+  .menu-toggle {
+    display: inline-flex; align-items: center; gap: 10px; margin-left: auto;
+    font-weight: 600; padding: 8px 14px;
+  }
+  .menu-icon { font-size: 18px; line-height: 1; }
+  #nav { display: none; width: 100%; flex-direction: column; padding: 4px 0 6px; }
+  .sidebar.menu-open #nav { display: flex; }
+  #nav a { padding: 12px 10px; font-size: 16px; }
+  .sidebar-foot { display: none; margin-top: 0; width: 100%; padding-bottom: 6px; }
+  .sidebar.menu-open .sidebar-foot { display: flex; }
+
+  .main { padding: 14px 12px calc(48px + env(safe-area-inset-bottom)); scroll-margin-top: 70px; }
+  .card { padding: 14px 12px; }
+  .page-head { margin-bottom: 14px; }
+  .page-head .actions { width: 100%; }
+  .page-head .actions > button { flex: 1 1 auto; }
+
+  /* Two figures a row rather than one tall column of them. */
+  .tiles { grid-template-columns: 1fr 1fr; gap: 10px; }
+  .tile { padding: 12px; }
+  .tile .value { font-size: 21px; }
+  .tile.hero { grid-column: 1 / -1; }
+
+  /* Date ranges: one scrollable row of choices, dates side by side below. */
+  .filters { gap: 8px; }
+  .seg { display: grid; grid-auto-flow: column; grid-auto-columns: 1fr; width: 100%; }
+  .seg button { padding: 6px 2px; font-size: 13px; min-width: 0; }
+  .filters label.field { flex: 1 1 0; min-width: 0; }
+
+  /* Tables become a stack of small cards: each value labelled, every button in reach. */
+  .table-wrap { overflow-x: visible; }
+  table.data, table.data tbody, table.data tfoot, table.data tr, table.data td { display: block; width: 100%; }
+  table.data thead { display: none; }
+  table.data tbody tr, table.data tfoot tr {
+    border: 1px solid var(--border); border-radius: 10px; padding: 6px 10px; margin-bottom: 8px;
+  }
+  table.data tbody tr:hover { background: none; }
+  table.data td, table.data tfoot td {
+    display: flex; justify-content: space-between; align-items: center; gap: 12px;
+    border: 0; padding: 5px 0; white-space: normal; text-align: right; min-width: 0;
+  }
+  table.data td::before {
+    content: attr(data-label); color: var(--text-secondary); font-size: 12px; font-weight: 500;
+    text-align: left; flex: none; max-width: 45%;
+  }
+  table.data td.nolabel::before, table.data td[data-label=""]::before { display: none; }
+  table.data td:first-child { font-weight: 600; justify-content: flex-start; text-align: left; }
+  table.data td.nolabel { justify-content: flex-start; flex-wrap: wrap; padding-top: 6px; border-top: 1px solid var(--grid); margin-top: 4px; }
+  table.data td.nolabel > span { flex-wrap: wrap; }
+  table.data td.wrap { min-width: 0; }
+  table.data tfoot td.empty-foot { display: none; }
+
+  /* Forms fill the screen; Save and Cancel stay at the bottom while scrolling. */
+  /* Block, not flex: a form taller than the screen keeps its background all the way down. */
+  .scrim { padding: 0; display: block; }
+  .modal, .modal.wide {
+    max-width: none; min-height: 100%; border-radius: 0; border: 0;
+    padding: 14px 14px 0; padding-top: max(14px, env(safe-area-inset-top));
+  }
+  /* A question (delete this?) stays a small card in the middle. */
+  .scrim:has(.modal.compact) { padding: 16px; display: flex; align-items: center; }
+  .modal.compact { min-height: 0; border-radius: 14px; border: 1px solid var(--border); padding: 18px; }
+  .modal.compact .modal-foot { position: static; margin: 18px 0 0; padding: 0; border: 0; background: none; }
+  .modal-grid { grid-template-columns: 1fr; }
+  .modal-foot {
+    position: sticky; bottom: 0; z-index: 2; margin: 18px -14px 0; padding: 10px 14px;
+    padding-bottom: max(10px, env(safe-area-inset-bottom));
+    background: var(--surface-1); border-top: 1px solid var(--border);
+  }
+  .modal-foot > button { flex: 1 1 0; }
+  .unsaved-bar { bottom: 64px; }
+
+  .toasts { left: 12px; right: 12px; bottom: max(12px, env(safe-area-inset-bottom)); }
+  .toast { max-width: none; }
+
+  /* Receipt lines: the item on its own row, then quantity, price and remove. */
+  .order-line-head { display: none; }
+  .order-line-main { flex-wrap: wrap; }
+  .order-line-main .grow { flex: 1 1 100%; }
+  .order-line-main .qty, .order-line-main .price { flex: 1 1 0; width: auto; }
+  .order-new-product { margin-left: 0; }
+  .order-np-row { gap: 8px 14px; }
+  .order-np-row .np-pair { flex-wrap: wrap; }
+  .order-totals { grid-template-columns: auto minmax(120px, 160px); }
+}
+
+/* The page behind an open form does not scroll along with it. */
+body:has(#modal-root .scrim) { overflow: hidden; }
+/* A card in a grid shrinks to its column instead of growing to fit a wide row
+   of buttons; the row scrolls inside it (see .seg on phones). */
+.grid > *, .card { min-width: 0; }
+.filters > * { max-width: 100%; }

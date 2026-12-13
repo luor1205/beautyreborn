@@ -25,6 +25,23 @@ function markActive(path) {
   for (const a of document.querySelectorAll('#nav a')) {
     a.classList.toggle('active', a.dataset.path === path);
   }
+  const current = ROUTES.find((r) => r.path === path);
+  document.getElementById('menu-current').textContent = current ? current.label : 'Menu';
+  setMenu(false);
+}
+
+/** On a phone the page list is folded behind the menu button. */
+function setMenu(open) {
+  document.querySelector('.sidebar').classList.toggle('menu-open', open);
+  document.getElementById('menu-toggle').setAttribute('aria-expanded', String(open));
+}
+
+function initMenu() {
+  const btn = document.getElementById('menu-toggle');
+  btn.addEventListener('click', () => setMenu(btn.getAttribute('aria-expanded') !== 'true'));
+  // Choosing the page already shown does not change the hash, so close here too.
+  document.getElementById('nav').addEventListener('click', (e) => { if (e.target.closest('a')) setMenu(false); });
+  document.addEventListener('keydown', (e) => { if (e.key === 'Escape') setMenu(false); });
 }
 
 async function route() {
@@ -117,6 +134,7 @@ function watchForUpdates() {
 }
 
 buildNav();
+initMenu();
 initTheme();
 initSignOut();
 watchForUpdates();
