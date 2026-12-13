@@ -241,8 +241,26 @@ docker exec -it beautyreborn node src/set-password.js 'a new password'
    ```bash
    zfs snapshot POOL/apps/beautyreborn@pre-$(date +%F-%H%M)
    ```
-3. **Apps → beautyreborn → Edit**, tick the option to pull the latest image, and
-   save. A plain *Restart* keeps the old image.
+3. **Apps → beautyreborn → Edit → Save**, with no changes. Because the YAML says
+   `pull_policy: always`, the app checks GitHub for a newer image as it starts and
+   downloads it. TrueNAS may still say the app is *up to date*: it does not
+   notice new versions of a Custom App's image, so go by GitHub, not that label.
+
+Check the YAML says `pull_policy: always`. With `never` (sometimes left over from
+an image built on the NAS) Save keeps running the old image; with no line at all,
+Docker downloads the image only the first time.
+
+If an update does not take, download the image from the NAS shell and save again:
+
+```bash
+sudo docker pull ghcr.io/luor1205/beautyreborn:latest
+```
+
+If a save fails, TrueNAS puts the app's previous YAML back: open Edit again and
+check the `image:` line before retrying.
+
+With `pull_policy: always` the app also checks GitHub when the NAS restarts; if
+GitHub cannot be reached at that moment, it may not start until it can.
 
 **Rolling back.** Each build is also tagged `sha-<commit>` (listed under the
 repo's **Packages**). Roll the dataset back to the snapshot, then set `image:` to

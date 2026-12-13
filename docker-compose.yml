@@ -1,7 +1,7 @@
 # Paste this into TrueNAS SCALE → Apps → Discover Apps → Custom App → Install
 # via YAML (see README, "Running on TrueNAS SCALE"). The image is built and
-# published by GitHub from this repo; to update, Edit the app, tick pulling the
-# latest image, and save.
+# published by GitHub from this repo; to update, snapshot the dataset, then
+# Edit the app and Save.
 #
 # Change POOL to your pool name before installing.
 
@@ -9,6 +9,10 @@ services:
   beautyreborn:
     # :latest follows main. To pin or roll back, use a sha-<commit> tag instead.
     image: ghcr.io/luor1205/beautyreborn:latest
+    # Check GitHub for a newer image whenever the app starts, so Edit → Save
+    # updates it. `never` would keep the image on the NAS forever, and `missing`
+    # (the default) only downloads it once.
+    pull_policy: always
     container_name: beautyreborn
     restart: unless-stopped
 
