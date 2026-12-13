@@ -93,6 +93,8 @@ function linesBlock(products, existing) {
       newBox);
     const row = {
       kind: 'stock', node,
+      // What the receipt reader read this line as, saved so the same item is recognised next time.
+      readAs: line.read_as || '',
       product: () => byName.get(name.value.trim().toLowerCase()) || null,
       cents: () => toCents(price.input.value),
       show(landed) {
@@ -101,11 +103,12 @@ function linesBlock(products, existing) {
         const n = Number(packs.value) || 0;
         const word = p ? plural(packName(p), n || 2) : 'packs';
         const each = n > 0 ? ` · ${money(landed / n)} each with tax and shipping` : '';
-        info.textContent = p ? `${packLabel(p)}${n ? ` · ${n} ${word}` : ''}${each}` : name.value.trim() ? `New product${each}` : '';
+        const again = line.remembered && p ? ' · as last time' : '';
+        info.textContent = p ? `${packLabel(p)}${n ? ` · ${n} ${word}` : ''}${each}${again}` : name.value.trim() ? `New product${each}` : '';
       },
       collect() {
         const p = row.product();
-        const base = { kind: 'stock', packs: Number(packs.value) || 0, line_cents: row.cents() };
+        const base = { kind: 'stock', packs: Number(packs.value) || 0, line_cents: row.cents(), read_as: row.readAs };
         if (p) return { ...base, product_id: p.id };
         return {
           ...base,
@@ -117,7 +120,7 @@ function linesBlock(products, existing) {
       },
     };
     remove.addEventListener('click', () => { node.remove(); rows.splice(rows.indexOf(row), 1); recalc(); });
-    toExpense.addEventListener('click', () => swap(row, expenseRow({ description: name.value.trim(), line_cents: row.cents() })));
+    toExpense.addEventListener('click', () => swap(row, expenseRow({ description: name.value.trim(), line_cents: row.cents(), read_as: row.readAs })));
     return row;
   }
 
@@ -137,13 +140,16 @@ function linesBlock(products, existing) {
         remove));
     const row = {
       kind: 'expense', node,
+      readAs: line.read_as || '',
       cents: () => toCents(price.input.value),
-      show(landed) { info.textContent = `Not for stock: an expense of ${money(landed)} with tax and shipping`; },
-      collect: () => ({ kind: 'expense', description: description.value.trim(), category: category.value, line_cents: row.cents() }),
+      show(landed) {
+        info.textContent = `Not for stock${line.remembered ? ' (as last time)' : ''}: an expense of ${money(landed)} with tax and shipping`;
+      },
+      collect: () => ({ kind: 'expense', description: description.value.trim(), category: category.value, line_cents: row.cents(), read_as: row.readAs }),
     };
     remove.addEventListener('click', () => { node.remove(); rows.splice(rows.indexOf(row), 1); recalc(); });
     toStock.addEventListener('click', () => {
-      const next = swap(row, stockRow({ product_name: description.value.trim(), packs: 1, line_cents: row.cents() }));
+      const next = swap(row, stockRow({ product_name: description.value.trim(), packs: 1, line_cents: row.cents(), read_as: row.readAs }));
       next.node.querySelector('.qty input').select();
     });
     return row;
@@ -212,9 +218,11 @@ function linesBlock(products, existing) {
     for (const r of rows.splice(0)) r.node.remove();
     for (const l of reading.lines) {
       const known = l.kind === 'stock' && byId.get(l.product_id);
-      if (l.kind === 'expense') add(expenseRow({ description: l.description, category: l.category, line_cents: l.line_total_cents }));
+      const memo = { read_as: l.description, remembered: !!l.remembered };
+      if (l.kind === 'expense') add(expenseRow({ ...memo, description: l.description, category: l.category, line_cents: l.line_total_cents }));
       else {
         add(stockRow({
+          ...memo,
           product_name: known ? known.name : l.description,
           packs: l.quantity || 1,
           line_cents: l.line_total_cents,

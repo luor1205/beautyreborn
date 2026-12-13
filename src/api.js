@@ -1055,10 +1055,11 @@ function parseOrder(b) {
   const lines = (Array.isArray(b.lines) ? b.lines : []).map((l, i) => {
     const n = i + 1;
     const lineCents = cents(l.line_cents, `Line ${n}'s price`);
+    const readAs = str(l.read_as).slice(0, 200);
     if (l.kind === 'expense') {
       const description = str(l.description);
       if (!description) throw bad(`Line ${n}: say what it is`);
-      return { kind: 'expense', description, category: str(l.category, EXPENSE_LINE_CATEGORY), line_cents: lineCents };
+      return { kind: 'expense', description, category: str(l.category, EXPENSE_LINE_CATEGORY), line_cents: lineCents, read_as: readAs };
     }
     const packs = num(l.packs);
     if (!(packs > 0)) throw bad(`Line ${n}: enter how many arrived`);
@@ -1079,7 +1080,7 @@ function parseOrder(b) {
         pack_price_cents: cents(np.pack_price_cents, `Line ${n}'s retail price`),
       };
     }
-    return { kind: 'stock', product_id: productId, new_product: newProduct, packs, line_cents: lineCents };
+    return { kind: 'stock', product_id: productId, new_product: newProduct, packs, line_cents: lineCents, read_as: readAs };
   });
   if (!lines.length) throw bad('Add at least one line from the receipt');
 
@@ -1119,10 +1120,10 @@ function writeOrderEffects(orderId, { order, lines, photoIds }) {
       ).run(np.name, np.category, np.unit, np.pack_name, np.pack_size, np.pack_price_cents, order.supplier).lastInsertRowid;
     }
     db.prepare(
-      `INSERT INTO purchase_order_lines (order_id, line_no, kind, product_id, packs, description, category, line_cents)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
+      `INSERT INTO purchase_order_lines (order_id, line_no, kind, product_id, packs, description, category, line_cents, read_as)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
     ).run(orderId, i + 1, l.kind, l.kind === 'stock' ? productId : null, l.kind === 'stock' ? l.packs : 0,
-      l.description || '', l.category || '', l.line_cents);
+      l.description || '', l.category || '', l.line_cents, l.read_as || '');
 
     if (l.kind === 'expense') {
       db.prepare(
@@ -1283,12 +1284,38 @@ api.get('/receipt-photos/:id', (req, res, next) => {
 api.get('/receipt-reader', h(() => ({ available: readerAvailable() })));
 
 /** Reads a stored photo or PDF and returns what is on it, for the order form to fill in. Saves nothing. */
+/**
+ * What the owner chose for each item on past receipts, newest choice first: an
+ * expense and its category, or the product it was received as. Keyed by what the
+ * receipt said (or an expense's description), so the reader can repeat it.
+ */
+function pastChoices(products) {
+  const active = new Map(products.map((p) => [p.id, p]));
+  const rows = db.prepare(
+    `SELECT l.kind, l.product_id, l.category,
+            CASE WHEN l.read_as != '' THEN l.read_as WHEN l.kind = 'expense' THEN l.description ELSE '' END AS text
+     FROM purchase_order_lines l JOIN purchase_orders o ON o.id = l.order_id
+     ORDER BY o.order_date DESC, o.id DESC, l.line_no`
+  ).all();
+  const seen = new Set();
+  const choices = [];
+  for (const r of rows) {
+    const key = r.text.trim().toLowerCase().replace(/\s+/g, ' ');
+    if (!key || seen.has(key)) continue;
+    seen.add(key);
+    if (r.kind === 'stock' && !active.has(r.product_id)) continue;
+    choices.push({ text: r.text.trim(), kind: r.kind, product_id: r.kind === 'stock' ? r.product_id : null, category: r.kind === 'expense' ? r.category : '' });
+    if (choices.length >= 150) break;
+  }
+  return choices;
+}
+
 api.post('/receipt-photos/:id/read', async (req, res, next) => {
   try {
     const photo = db.prepare(`SELECT * FROM receipt_photos WHERE id = ?`).get(int(req.params.id));
     if (!photo) throw new HttpError(404, 'Photo not found');
     const products = db.prepare(`SELECT id, name, category, unit, pack_name, pack_size FROM products WHERE active = 1 ORDER BY name`).all();
-    res.json(await readReceipt(readFileSync(join(receiptsDir, photo.filename)), photo.mime, products));
+    res.json(await readReceipt(readFileSync(join(receiptsDir, photo.filename)), photo.mime, products, pastChoices(products)));
   } catch (err) {
     next(err);
   }

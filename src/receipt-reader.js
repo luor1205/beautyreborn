@@ -66,6 +66,8 @@ Each line is either "stock" (product the studio keeps on its shelves: skin care 
 
 Match a stock line to the product list only when it is clearly the same product; a different size is a different product. For a line with no match, describe how it comes: a "Hydrating Cream 500ml" is pack_name "bottle", pack_size 500, unit "ml"; a "Sheet masks 10 pack" is "box", 10, "piece".
 
+When the owner's earlier choices list the same item, follow them: the same kind, and the same product or expense category.
+
 Give each new product a category: reuse one of the studio's product categories when it fits, otherwise a short new one in the same style (e.g. Serum, Mask, Cleanser). Give each expense line one of these categories: ${EXPENSE_CATEGORIES.join(', ')}.
 
 Money is in cents. Line totals are what the line costs in total, not the unit price. Copy figures exactly as printed; if something cannot be read, give your best reading and say so in notes. Do not invent lines.`;
@@ -76,6 +78,30 @@ function productList(products) {
   return 'Products the studio already stocks (id: name, how it comes):\n' + products
     .map((p) => `${p.id}: ${p.name} (${p.pack_size > 1 ? `${p.pack_name || 'pack'} of ${p.pack_size} ${p.unit}` : p.pack_name || p.unit})`)
     .join('\n') + (categories.length ? `\n\nThe studio's product categories: ${categories.join(', ')}` : '');
+}
+
+const keyOf = (text) => String(text || '').trim().toLowerCase().replace(/\s+/g, ' ');
+
+function choiceList(choices, products) {
+  if (!choices.length) return '';
+  const names = new Map(products.map((p) => [p.id, p.name]));
+  return '\n\nThe owner\'s earlier choices for items on past receipts:\n' + choices
+    .map((c) => `"${c.text}": ${c.kind === 'expense' ? `expense (${c.category || 'Supplies'})` : `stock, product ${c.product_id} (${names.get(c.product_id)})`}`)
+    .join('\n');
+}
+
+/** An item read exactly as before comes back as the owner chose last time, and says so. */
+function applyChoices(reading, choices) {
+  const byKey = new Map(choices.map((c) => [keyOf(c.text), c]));
+  for (const line of reading.lines || []) {
+    const c = byKey.get(keyOf(line.description));
+    if (!c) continue;
+    line.kind = c.kind;
+    line.product_id = c.product_id;
+    line.category = c.category;
+    line.remembered = true;
+  }
+  return reading;
 }
 
 function fakeReading(products) {
@@ -99,12 +125,13 @@ class ReaderError extends Error {
  * @param {Buffer} data the file
  * @param {string} mime its type
  * @param {Array} products the studio's products, to match lines against
+ * @param {Array} choices what the owner chose for items on past receipts
  */
-export async function readReceipt(data, mime, products) {
+export async function readReceipt(data, mime, products, choices = []) {
   if (fake) {
     // Long enough for the interface's "reading" banner to be seen and tested.
     await new Promise((resolve) => setTimeout(resolve, 1500));
-    return fakeReading(products);
+    return applyChoices(fakeReading(products), choices);
   }
   if (!client) {
     throw new ReaderError('Reading receipts needs an Anthropic API key. Set ANTHROPIC_API_KEY where the app runs, then restart it.', 503);
@@ -128,7 +155,7 @@ export async function readReceipt(data, mime, products) {
       system: SYSTEM,
       messages: [{
         role: 'user',
-        content: [file, { type: 'text', text: `${productList(products)}\n\nRead this receipt.` }],
+        content: [file, { type: 'text', text: `${productList(products)}${choiceList(choices, products)}\n\nRead this receipt.` }],
       }],
     });
   } catch (err) {
@@ -142,9 +169,11 @@ export async function readReceipt(data, mime, products) {
   if (response.stop_reason === 'refusal') throw new ReaderError('This receipt could not be read. Enter it by hand.', 422);
   if (response.stop_reason === 'max_tokens') throw new ReaderError('This receipt is too long to read in one go. Enter it by hand, or split it.', 422);
   const text = response.content.filter((b) => b.type === 'text').map((b) => b.text).join('');
+  let reading;
   try {
-    return JSON.parse(text);
+    reading = JSON.parse(text);
   } catch {
     throw new ReaderError('The reading came back incomplete. Try again.');
   }
+  return applyChoices(reading, choices);
 }

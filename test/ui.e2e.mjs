@@ -1040,6 +1040,58 @@ try {
   if (!firstCopy?.id) check('setting up the duplicate test order', false, JSON.stringify(firstCopy).slice(0, 120));
   await js(`sessionStorage.removeItem('br-range-orders')`);
 
+  /* 13k. The reader remembers what the owner chose for each item last time */
+  if (reader.available) {
+    const memTag = Date.now().toString(36).toUpperCase();
+    const uploadReceipt = () => js(`(() => {
+      const bytes = Uint8Array.from(atob('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII='), c => c.charCodeAt(0));
+      const dt = new DataTransfer();
+      dt.items.add(new File([bytes], 'receipt.png', { type: 'image/png' }));
+      const picker = document.querySelector('#modal-root input[type=file]');
+      picker.files = dt.files;
+      picker.dispatchEvent(new Event('change'));
+    })()`);
+    const readLines = () => js(`[...document.querySelectorAll('#modal-root .order-line')].map(l => ({
+      name: l.querySelector('.grow input').value,
+      kind: l.querySelector('.qty select') ? 'expense' : 'stock',
+      category: l.querySelector('.qty select')?.value || '',
+      info: l.querySelector('.hint')?.textContent || '',
+    }))`);
+    await goto('#/inventory');
+    await click('Receive an order');
+    await sleep(900);
+    await uploadReceipt();
+    await sleep(3200);
+    // This time: the eye cream is not stock but an expense under Other, and spatulas are Supplies.
+    await js(`[...document.querySelectorAll('#modal-root .order-line')][1].querySelector('button.link').click()`);
+    await sleep(200);
+    await js(`(() => {
+      const sel = (i) => [...document.querySelectorAll('#modal-root .order-line')][i].querySelector('.qty select');
+      for (const [i, v] of [[1, 'Other'], [2, 'Supplies']]) { const s = sel(i); s.value = v; s.dispatchEvent(new Event('change', { bubbles: true })); }
+    })()`);
+    await setField('Order or receipt #', `MEM-${memTag}`);
+    await click('Receive order', 'document.getElementById("modal-root")');
+    await sleep(1200);
+    check('an order read from a receipt saves with the owner\'s choices', !(await modalOpen()), (await modalError()) || '');
+
+    await click('Receive an order');
+    await sleep(900);
+    await uploadReceipt();
+    await sleep(3200);
+    const again = await readLines();
+    const eyeLine = again.find((l) => l.name === 'Peptide Eye Cream 50ml');
+    const spatulas = again.find((l) => l.name === 'Spatulas');
+    check('the next receipt with the same item comes back as the owner chose last time',
+      eyeLine?.kind === 'expense' && eyeLine?.category === 'Other' && spatulas?.category === 'Supplies',
+      JSON.stringify(again.map((l) => `${l.kind}:${l.name}:${l.category}`)));
+    check('a line that follows an earlier choice says so', /as last time/.test(eyeLine?.info || ''), eyeLine?.info);
+    await js(`document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))`);
+    await sleep(400);
+    for (const o of (await apiGet('/orders?from=1900-01-01&to=2999-12-31')).filter((o) => o.reference === `MEM-${memTag}`)) {
+      await js(`fetch('/api/orders/${o.id}', { method: 'DELETE' }).then(r => r.json())`);
+    }
+  }
+
   /* 13h. Log a service from the dashboard opens the form right there */
   await goto('#/dashboard');
   await click('Log a service');

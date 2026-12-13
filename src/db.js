@@ -219,7 +219,10 @@ CREATE TABLE IF NOT EXISTS purchase_order_lines (
   packs       REAL NOT NULL DEFAULT 0,
   description TEXT NOT NULL DEFAULT '',
   category    TEXT NOT NULL DEFAULT '',
-  line_cents  INTEGER NOT NULL DEFAULT 0
+  line_cents  INTEGER NOT NULL DEFAULT 0,
+  -- The item as the receipt reader read it, so the next receipt with the same
+  -- item comes back as the owner chose this time (stock or expense, which product).
+  read_as     TEXT NOT NULL DEFAULT ''
 );
 CREATE INDEX IF NOT EXISTS idx_po_lines_order ON purchase_order_lines(order_id);
 
@@ -310,6 +313,7 @@ addColumn('products', 'pack_name', `TEXT NOT NULL DEFAULT ''`);
 addColumn('products', 'pack_size', 'REAL NOT NULL DEFAULT 1');
 addColumn('inventory_tx', 'purchase_order_id', 'INTEGER REFERENCES purchase_orders(id)');
 addColumn('expenses', 'purchase_order_id', 'INTEGER REFERENCES purchase_orders(id)');
+addColumn('purchase_order_lines', 'read_as', `TEXT NOT NULL DEFAULT ''`);
 addColumn('service_types', 'package_price_cents', 'INTEGER NOT NULL DEFAULT 0');
 addColumn('service_logs', 'rate', `TEXT NOT NULL DEFAULT 'standard'`);
 addColumn('gift_redemptions', 'inventory_tx_id', 'INTEGER REFERENCES inventory_tx(id)');
